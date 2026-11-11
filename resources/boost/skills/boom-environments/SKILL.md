@@ -1,0 +1,68 @@
+---
+name: boom-environments
+description: 'Activate when creating, entering, inspecting or removing a boom (an isolated Laravel Sail instance of the project in its own git worktree), when the working directory is inside a `<project>.booms/<name>` directory or `.env` sets BOOM_NAME, or when the user mentions boom, booms, `boom create`, `boom destroy`, parallel environments or isolated Sail instances.'
+license: MIT
+---
+
+# Boom environments
+
+A boom is an isolated Laravel Sail instance of the project: a git worktree at `../<project>.booms/<name>` on its own branch, its own Compose project and volumes holding a copy of the main checkout's data, and an OrbStack HTTPS domain. Work in one boom never touches the main checkout or other booms.
+
+## Am I in a boom?
+
+You are in a boom when the working directory is inside `<project>.booms/<name>` or the project's `.env` sets `BOOM_NAME`. Run `vendor/bin/boom list --json` from the main checkout or any boom to see every boom with its path, URL, branch and status.
+
+## Creating a boom
+
+The package installs the CLI as `vendor/bin/boom`; run it from the main checkout or any boom of the project (each boom has its own copy of `vendor`). Always pass `--json`: stdout then holds exactly one JSON document and progress goes to stderr.
+
+```sh
+vendor/bin/boom create --ticket ABC-123 --json        # name and domain abc-123, branch abc-123
+vendor/bin/boom create login-fix --json               # branch boom/login-fix
+vendor/bin/boom create login-fix --ticket ABC-123 --json   # name login-fix, branch abc-123-login-fix
+```
+
+- `--from <ref>` branches from that ref instead of the freshly fetched default branch.
+- `--from-boom <name>` copies data from another boom instead of the main checkout.
+- Names are lowercase letters, digits and dashes.
+
+The result:
+
+```json
+{
+    "name": "abc-123",
+    "project": "my-app",
+    "path": "/Users/me/Projects/my-app.booms/abc-123",
+    "url": "https://abc-123.my-app.local",
+    "db_host": "pgsql.my-app-abc-123.orb.local",
+    "branch": "abc-123",
+    "status": "running",
+    "compose_project": "my-app-abc-123",
+    "warnings": []
+}
+```
+
+Read every entry in `warnings`. One says `aprivette/boom is not installed`: the app then generates `http://` URLs behind OrbStack's HTTPS proxy and pages render blank in the browser until the project requires the package.
+
+## Working in a boom
+
+- Do all work inside `path`. Run `./vendor/bin/sail ...` there; it targets only this boom's containers.
+- The app is served at `url` over HTTPS. From the host the database is at `db_host`; inside the containers `DB_HOST` works as usual.
+- A boom serves built assets only: after frontend changes, run `./vendor/bin/sail npm run build` in the boom.
+- Commit on the boom's branch. `create` never pulls, checks out or writes in the main checkout, and nothing in a boom is shared with it.
+
+## Other commands
+
+Every command takes `--json`.
+
+| Command | What it does |
+| --- | --- |
+| `vendor/bin/boom list` | Every boom of the project with branch, status and URL. |
+| `vendor/bin/boom info <name>` | Path, URL, DB host, branch and status. |
+| `vendor/bin/boom up <name>` | Start the boom's containers. |
+| `vendor/bin/boom down <name>` | Stop and remove its containers. Volumes and data are kept. |
+| `vendor/bin/boom destroy <name> [--force]` | Remove its containers, volumes, data and worktree. Refuses on uncommitted changes unless `--force`, which loses them. Deletes the branch only when it has no commits missing from the default branch. |
+
+## Failures
+
+Every command exits 1 on failure and, with `--json`, prints `{"error": "..."}`. A failed `create` rolls back what it can; when it leaves a partial boom behind, the error names the destroy command that removes it: `vendor/bin/boom destroy <name> --force`.

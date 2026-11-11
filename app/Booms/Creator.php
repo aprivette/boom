@@ -1,0 +1,461 @@
+<?php
+
+namespace Boom\Booms;
+
+use Boom\Support\BoomException;
+use Boom\Support\Shell;
+use Closure;
+use Throwable;
+
+/**
+ * Builds a new boom: worktree, cloned ignored files, compose override, rewritten
+ * .env, copied volumes, running containers and refreshed dependencies.
+ */
+class Creator
+{
+    /** @var list<string> */
+    private array $warnings = [];
+
+    /** @var Closure(string): void */
+    private Closure $progress;
+
+    public function __construct(
+        private readonly Shell $shell,
+        private readonly Docker $docker,
+    ) {}
+
+    /**
+     * @param  Closure(string): void  $progress
+     * @return array{0: Boom, 1: list<string>} the boom and any warnings
+     */
+    public function create(Project $project, ?string $name, ?string $ticket, ?string $from, ?string $fromBoom, Closure $progress): array
+    {
+        $this->progress = $progress;
+        $this->warnings = [];
+
+        $branch = Boom::branchFor($name, $ticket);
+        $name = Boom::validateName($name ?? strtolower((string) $ticket));
+        $domain = Boom::domainFor($project, $name, $ticket);
+        $path = $project->boomsPath().'/'.$name;
+        $booms = $project->booms($this->docker);
+
+        if (file_exists($path) || isset($booms[$name])) {
+            throw new BoomException("A boom named \"{$name}\" already exists at {$path}. Pick another name or run `boom destroy {$name}`.");
+        }
+        if ($project->branchExists($branch)) {
+            throw new BoomException("Branch {$branch} already exists. Pick another name, or delete the branch first.");
+        }
+        foreach ($booms as $other) {
+            if ($other->domain() === $domain) {
+                throw new BoomException("Domain {$domain} is already used by boom \"{$other->name}\". Destroy that boom or use a different ticket or name.");
+            }
+        }
+
+        $source = $fromBoom === null ? null : $project->boom($this->docker, $fromBoom);
+        if ($source !== null && $source->worktree === null) {
+            throw new BoomException("Boom \"{$fromBoom}\" has no worktree, so its volumes cannot be located.");
+        }
+
+        // Resolve the boom's Compose project from the main checkout's compose files
+        // and refuse before anything is created if it would collide.
+        $sourceConfig = $this->docker->config($source?->path() ?? $project->path);
+        $planned = new Boom($project, $name, null);
+        $this->assertIsolated(
+            $planned,
+            $this->docker->config($project->path, $project->baseComposeFiles(), $planned->composeProject()),
+            $sourceConfig['volumes'],
+        );
+
+        if ($from === null) {
+            $default = $project->defaultBranch();
+            $this->step("Fetching {$default} from origin");
+            $project->fetchDefaultBranch($default);
+            $from = $project->defaultRef($default);
+        }
+
+        $this->step("Creating worktree {$path} on branch {$branch} from {$from}");
+        // --no-track: the boom branch is new work, not a copy of origin's branch.
+        $project->git('worktree', 'add', '--no-track', '-b', $branch, $path, $from);
+        $boom = new Boom($project, $name, new Worktree($path, $branch));
+
+        // Nothing exists in Docker yet: on failure, remove the worktree, branch and override.
+        try {
+            // Marks the branch as this boom's, so destroy never deletes a branch it did not create.
+            $project->git('config', "branch.{$branch}.boom", $name);
+            $this->prepare($project, $boom, $domain);
+            // The branch may define different volumes than the main checkout: check again.
+            $this->assertIsolated($boom, $this->docker->config($boom->path()), $sourceConfig['volumes']);
+        } catch (Throwable $e) {
+            $undoFailures = $this->rollback($boom, $branch);
+
+            if ($undoFailures === []) {
+                throw $e;
+            }
+
+            throw new BoomException($e->getMessage()."\n\nCleaning up also failed:\n".implode("\n", $undoFailures), previous: $e);
+        }
+
+        try {
+            $this->launch($project, $boom, $sourceConfig);
+        } catch (Throwable $e) {
+            throw new BoomException($e->getMessage()."\n\nThe partial boom was left in place. Remove it with `boom destroy {$name} --force`.", previous: $e);
+        }
+
+        return [$boom, $this->warnings];
+    }
+
+    /**
+     * Refuse when the boom would share data with something else: external volumes,
+     * volumes with hardcoded names, or a Compose project or volume that already exists.
+     *
+     * @param  array{volumes: array<string, string>, externalVolumes: array<string, string>}  $config  the boom's resolved config
+     * @param  array<string, string>  $sourceVolumes
+     */
+    private function assertIsolated(Boom $boom, array $config, array $sourceVolumes): void
+    {
+        $volumes = $config['volumes'];
+
+        if ($config['externalVolumes'] !== []) {
+            throw new BoomException('The compose file uses external volumes ('.implode(', ', $config['externalVolumes']).'). A boom would mount the same live volumes as the main checkout, so boom cannot isolate this project.');
+        }
+
+        foreach ($volumes as $key => $volume) {
+            if (in_array($volume, $sourceVolumes, true)) {
+                throw new BoomException("Volume \"{$key}\" resolves to {$volume} for both the source and the boom: the base compose file hardcodes volume names (`name:`), so boom cannot give this boom its own data.");
+            }
+        }
+
+        $containers = $this->docker->containerNames($boom->composeProject());
+        if ($containers !== []) {
+            throw new BoomException("Compose project {$boom->composeProject()} already has containers (".implode(', ', $containers).'). It belongs to something else, probably a sibling project. Pick another boom name.');
+        }
+
+        foreach ($volumes as $volume) {
+            if ($this->docker->volumeExists($volume)) {
+                throw new BoomException("Volume {$volume} already exists and belongs to something else. Pick another boom name.");
+            }
+        }
+    }
+
+    /**
+     * Undo the worktree, branch and override. Every step is attempted; failures
+     * are returned so they can be reported next to the original error.
+     *
+     * @return list<string>
+     */
+    private function rollback(Boom $boom, string $branch): array
+    {
+        $this->step('Removing the worktree, branch and override created so far');
+        $failures = [];
+
+        foreach ([
+            fn () => $boom->project->git('worktree', 'remove', '--force', $boom->path()),
+            fn () => $boom->project->git('branch', '-D', $branch),
+            fn () => $boom->removeOverride(),
+        ] as $undo) {
+            try {
+                $undo();
+            } catch (Throwable $e) {
+                $failures[] = $e->getMessage();
+            }
+        }
+
+        return $failures;
+    }
+
+    private function prepare(Project $project, Boom $boom, string $domain): void
+    {
+        $this->step('Cloning gitignored files from the main checkout');
+        $this->cloneIgnored($project->path, $boom->path());
+
+        $this->step('Writing compose override and .env');
+        $baseFiles = $project->baseComposeFiles();
+        $config = $this->docker->config($boom->path(), $baseFiles);
+        file_put_contents($boom->overridePath(), ComposeOverride::render(
+            $project->name(),
+            $boom->name,
+            $domain,
+            $project->appService(),
+            array_keys($config['services']),
+            array_keys($config['volumes']),
+            $config['networks'],
+        ));
+
+        $env = $boom->env();
+        $env->set('APP_URL', "https://{$domain}");
+        $env->set('COMPOSE_PROJECT_NAME', $boom->composeProject());
+        $env->set('COMPOSE_FILE', implode(':', [...$baseFiles, $boom->overridePath()]));
+        // Read by the package's service provider: it makes the app trust OrbStack's proxy.
+        $env->set('BOOM_NAME', $boom->name);
+        foreach (['SESSION_DOMAIN', 'SANCTUM_STATEFUL_DOMAINS'] as $key) {
+            if ($env->has($key)) {
+                $env->set($key, $domain);
+            }
+        }
+    }
+
+    /**
+     * @param  array{name: string, volumes: array<string, string>}  $source
+     */
+    private function launch(Project $project, Boom $boom, array $source): void
+    {
+        $this->step('Creating containers and volumes');
+        $this->docker->sail($boom->path(), ['create']);
+
+        $this->copyData($source, $boom);
+
+        $this->step('Starting containers');
+        $this->docker->sail($boom->path(), ['up', '-d']);
+
+        $this->installDependencies($project, $boom);
+
+        if (! self::hasPackage($boom->path())) {
+            $this->warn('aprivette/boom is not installed in this project, so pages will render blank over HTTPS unless the app already trusts proxies: Laravel generates http:// URLs that the browser blocks. Install it with `composer require --dev aprivette/boom` (the boom README has the repository entry it needs).');
+        }
+
+        $this->step("Waiting for {$boom->url()} to answer");
+        if (! $this->serving($boom)) {
+            $this->warn("{$boom->url()} did not answer within 60 seconds. Check `./vendor/bin/sail logs` in {$boom->path()}.");
+        }
+    }
+
+    /** Separate so tests can skip the real network wait. */
+    protected function serving(Boom $boom): bool
+    {
+        return $boom->waitUntilServing();
+    }
+
+    /**
+     * Never cloned: logs; public/hot, which would point the boom at the main
+     * checkout's Vite; and bootstrap/cache, whose cached config would make the boom
+     * ignore its own .env (Laravel rebuilds what it needs on boot).
+     */
+    private const NOT_CLONED = ['storage/logs', 'public/hot', 'bootstrap/cache'];
+
+    /**
+     * APFS-clone every gitignored file and directory of the main checkout into the boom.
+     */
+    private function cloneIgnored(string $from, string $to): void
+    {
+        $entries = $this->shell->run(['git', '-C', $from, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']);
+
+        foreach (array_filter(explode("\0", $entries)) as $entry) {
+            $this->cloneEntry($from, $to, rtrim($entry, '/'));
+        }
+    }
+
+    private function cloneEntry(string $from, string $to, string $entry): void
+    {
+        if (! self::shouldClone($entry)) {
+            return;
+        }
+
+        $source = "{$from}/{$entry}";
+        $target = "{$to}/{$entry}";
+        $isDir = is_dir($source) && ! is_link($source);
+
+        // git reports a directory holding only ignored files as one entry; open it
+        // up when something inside it must not be cloned.
+        if ($isDir && self::containsNotCloned($entry)) {
+            foreach (array_diff(scandir($source), ['.', '..']) as $child) {
+                $this->cloneEntry($from, $to, "{$entry}/{$child}");
+            }
+
+            return;
+        }
+
+        if (! is_dir(dirname($target))) {
+            mkdir(dirname($target), 0755, true);
+        }
+
+        // A trailing slash makes cp merge the directory's contents into $target.
+        $this->shell->run(['cp', '-c', '-R', '-p', $isDir ? "{$source}/" : $source, $target]);
+    }
+
+    /** Booms serve built assets only and start with empty logs. */
+    public static function shouldClone(string $entry): bool
+    {
+        $entry = rtrim($entry, '/');
+
+        foreach (self::NOT_CLONED as $excluded) {
+            if ($entry === $excluded || str_starts_with($entry, "{$excluded}/")) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static function containsNotCloned(string $dir): bool
+    {
+        foreach (self::NOT_CLONED as $excluded) {
+            if (str_starts_with($excluded, "{$dir}/")) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Raw-copy every named volume from the source into the boom, with the source's
+     * running containers paused. They are unpaused on every exit path.
+     *
+     * @param  array{name: string, volumes: array<string, string>}  $source
+     */
+    private function copyData(array $source, Boom $boom): void
+    {
+        $targets = $this->docker->config($boom->path())['volumes'];
+        $copies = [];
+
+        foreach ($targets as $key => $target) {
+            $from = $source['volumes'][$key] ?? null;
+
+            if ($from === null || ! $this->docker->volumeExists($from)) {
+                $this->warn("Source volume for \"{$key}\" (".($from ?? 'not defined').') does not exist. The boom starts with an empty volume.');
+            } else {
+                $copies[$from] = $target;
+            }
+        }
+
+        if ($copies === []) {
+            return;
+        }
+
+        // One copy per source at a time: a concurrent create from the same source
+        // must not see our pause as its own, or lift it while we copy.
+        $lock = fopen(sys_get_temp_dir()."/boom-{$source['name']}.lock", 'c');
+        if (! flock($lock, LOCK_EX | LOCK_NB)) {
+            $this->step("Waiting for another boom copying from {$source['name']}");
+            flock($lock, LOCK_EX);
+        }
+
+        try {
+            // Read inside the lock. Containers someone else already paused stay
+            // as they are: neither paused nor unpaused by us.
+            $paused = $this->docker->runningContainers($source['name']);
+            $unpaused = false;
+            $unpause = function () use ($paused, &$unpaused): void {
+                if (! $unpaused) {
+                    $this->docker->unpause($paused);
+                    $unpaused = true;
+                }
+            };
+
+            $previous = $this->trapSignals($unpause, "Interrupted. {$source['name']} was unpaused. Remove the partial boom with `boom destroy {$boom->name} --force`.");
+            register_shutdown_function($unpause);
+
+            try {
+                if ($paused !== []) {
+                    $this->step('Pausing '.count($paused)." running container(s) of {$source['name']}");
+                    $this->docker->pause($paused);
+                }
+
+                foreach ($copies as $from => $to) {
+                    $this->step("Copying volume {$from} -> {$to}");
+                    $this->docker->copyVolume($from, $to);
+                }
+            } finally {
+                if ($paused !== []) {
+                    $this->step("Unpausing {$source['name']}");
+                }
+                $unpause();
+                $this->restoreSignals($previous);
+            }
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+    }
+
+    /**
+     * Unpause the source when the user interrupts the copy, then exit.
+     *
+     * @return array<int, mixed> the handlers that were replaced
+     */
+    private function trapSignals(Closure $unpause, string $message): array
+    {
+        $previous = [];
+
+        if (! function_exists('pcntl_signal')) {
+            return $previous;
+        }
+
+        pcntl_async_signals(true);
+        foreach ([SIGINT, SIGTERM, SIGHUP] as $signal) {
+            $previous[$signal] = pcntl_signal_get_handler($signal);
+            pcntl_signal($signal, function (int $signal) use ($unpause, $message): void {
+                $unpause();
+                fwrite(STDERR, PHP_EOL.$message.PHP_EOL);
+                exit(128 + $signal);
+            });
+        }
+
+        return $previous;
+    }
+
+    /**
+     * @param  array<int, mixed>  $previous
+     */
+    private function restoreSignals(array $previous): void
+    {
+        foreach ($previous as $signal => $handler) {
+            pcntl_signal($signal, $handler);
+        }
+    }
+
+    private function installDependencies(Project $project, Boom $boom): void
+    {
+        $user = $boom->env()->get('APP_USER') ?: 'sail';
+        $service = $project->appService();
+
+        if (self::differs("{$project->path}/composer.lock", "{$boom->path()}/composer.lock")) {
+            $this->step('composer.lock differs from the main checkout: running composer install in the boom');
+            $authFile = ($_SERVER['HOME'] ?? getenv('HOME')).'/.composer/auth.json';
+            $auth = is_file($authFile) ? ['COMPOSER_AUTH' => (string) file_get_contents($authFile)] : [];
+
+            $this->docker->sail(
+                $boom->path(),
+                ['exec', '-T', '-u', $user, ...($auth ? ['-e', 'COMPOSER_AUTH'] : []), $service, 'composer', 'install', '--no-interaction'],
+                $auth,
+            );
+        }
+
+        if (self::differs("{$project->path}/package-lock.json", "{$boom->path()}/package-lock.json")) {
+            $this->step('package-lock.json differs from the main checkout: running npm ci in the boom');
+            $this->docker->sail($boom->path(), ['exec', '-T', '-u', $user, $service, 'npm', 'ci']);
+        }
+    }
+
+    /** Whether Composer installed aprivette/boom (and so its service provider) in $dir. */
+    private static function hasPackage(string $dir): bool
+    {
+        $file = "{$dir}/vendor/composer/installed.json";
+        $installed = is_file($file) ? json_decode((string) file_get_contents($file), true) : null;
+
+        foreach ($installed['packages'] ?? [] as $package) {
+            if (($package['name'] ?? null) === 'aprivette/boom') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** True when the boom has the file and its content differs from the main checkout's. */
+    private static function differs(string $main, string $boom): bool
+    {
+        return is_file($boom) && (! is_file($main) || md5_file($main) !== md5_file($boom));
+    }
+
+    private function step(string $message): void
+    {
+        ($this->progress)($message);
+    }
+
+    private function warn(string $message): void
+    {
+        $this->warnings[] = $message;
+        ($this->progress)("Warning: {$message}");
+    }
+}

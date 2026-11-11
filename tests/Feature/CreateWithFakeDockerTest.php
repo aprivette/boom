@@ -1,0 +1,447 @@
+<?php
+
+use Boom\Booms\Boom;
+use Boom\Booms\Creator;
+use Boom\Booms\Docker;
+use Boom\Support\Shell;
+use Illuminate\Support\Facades\Artisan;
+use Tests\Support\FakeShell;
+
+/*
+ * Real git and cp against a throwaway repository; Docker and Sail are faked.
+ */
+
+beforeEach(function () {
+    $this->root = realpath(sys_get_temp_dir()).'/boom-'.bin2hex(random_bytes(4));
+    $this->project = 'boomfake-'.bin2hex(random_bytes(3));
+    $this->repo = "{$this->root}/{$this->project}";
+    $this->booms = "{$this->repo}.booms";
+    $this->mainEnv = "APP_URL=http://localhost\nSESSION_DOMAIN=null\nDB_HOST=pgsql\n";
+
+    put("{$this->repo}/.gitignore", "/vendor\n/node_modules\n.env\n/public/hot\n");
+    put("{$this->repo}/compose.yaml", "services: {}\n");
+    put("{$this->repo}/composer.lock", "{\"v\": 1}\n");
+    put("{$this->repo}/package-lock.json", "{\"v\": 1}\n");
+    put("{$this->repo}/storage/logs/.gitignore", "*\n!.gitignore\n");
+    put("{$this->repo}/bootstrap/cache/.gitignore", "*\n!.gitignore\n");
+    git($this->repo, 'init', '-q', '-b', 'main');
+    git($this->repo, 'add', '.');
+    git($this->repo, 'commit', '-qm', 'init');
+
+    // Ignored files present in the main checkout.
+    put("{$this->repo}/.env", $this->mainEnv);
+    put("{$this->repo}/vendor/bin/sail", '');
+    put("{$this->repo}/node_modules/pkg/index.js", 'x');
+    put("{$this->repo}/storage/logs/laravel.log", 'log line');
+    put("{$this->repo}/public/hot", 'http://localhost:5173');
+    put("{$this->repo}/bootstrap/cache/config.php", '<?php return [];');
+    put("{$this->repo}/bootstrap/cache/packages.php", '<?php return [];');
+
+    $this->shell = new FakeShell;
+    $this->shell->seed($this->project);
+    $this->app->instance(Shell::class, $this->shell);
+    $this->app->bind(Creator::class, fn ($app) => new class($app->make(Shell::class), $app->make(Docker::class)) extends Creator
+    {
+        protected function serving(Boom $boom): bool
+        {
+            return true;
+        }
+    });
+
+    $this->cwd = getcwd();
+    chdir($this->repo);
+});
+
+afterEach(function () {
+    chdir($this->cwd);
+    exec('rm -rf '.escapeshellarg($this->root));
+    array_map('unlink', glob(sys_get_temp_dir()."/boom-{$this->project}*.lock") ?: []);
+});
+
+/**
+ * @return array{0: int, 1: array<string, mixed>, 2: string} exit code, JSON result, raw output including progress
+ */
+function createBoom(array $args): array
+{
+    $code = Artisan::call('create', [...$args, '--json' => true]);
+    $output = Artisan::output();
+
+    return [$code, json_decode(substr($output, strpos($output, "{\n")), true), $output];
+}
+
+it('wires the worktree, .env, override and cloned files', function () {
+    [$code] = createBoom(['name' => 'web', '--ticket' => 'ABC-7']);
+    $boom = "{$this->booms}/web";
+    $override = "{$this->booms}/web.compose.yaml";
+    $domain = "abc-7.{$this->project}.local";
+
+    expect($code)->toBe(0);
+
+    $env = file_get_contents("{$boom}/.env");
+    expect($env)->toContain("APP_URL=https://{$domain}\n")
+        ->toContain("COMPOSE_PROJECT_NAME={$this->project}-web\n")
+        ->toContain("COMPOSE_FILE=compose.yaml:{$override}\n")
+        ->toContain("BOOM_NAME=web\n")
+        ->toContain("SESSION_DOMAIN={$domain}\n")
+        ->not->toContain('SANCTUM_STATEFUL_DOMAINS')
+        ->and(file_get_contents("{$this->repo}/.env"))->toBe($this->mainEnv);
+
+    expect(file_exists("{$boom}/vendor/bin/sail"))->toBeTrue()
+        ->and(file_exists("{$boom}/node_modules/pkg/index.js"))->toBeTrue()
+        ->and(file_exists("{$boom}/storage/logs/laravel.log"))->toBeFalse()
+        ->and(file_exists("{$boom}/public/hot"))->toBeFalse()
+        ->and(file_exists("{$boom}/bootstrap/cache/config.php"))->toBeFalse()
+        ->and(file_exists("{$boom}/bootstrap/cache/packages.php"))->toBeFalse()
+        ->and(file_exists("{$boom}/bootstrap/cache/.gitignore"))->toBeTrue();
+
+    expect(file_get_contents($override))
+        ->toContain("  \"laravel.test\":\n    ports: !reset []")
+        ->toContain("  \"pgsql\":\n    ports: !reset []")
+        ->toContain("volumes:\n  \"sail-pgsql\":\n    labels:")
+        ->toContain("networks:\n  \"sail\":\n    labels:")
+        ->toContain("dev.orbstack.domains: \"{$domain}\"");
+
+    expect(git($this->repo, 'config', '--get', 'branch.abc-7-web.boom'))->toBe('web');
+});
+
+it('copies every volume while all running source containers are paused, then unpauses them', function () {
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+
+    $sourceContainers = ["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"];
+
+    expect($this->shell->copies)->toHaveCount(1)
+        ->and($this->shell->copies[0]['from'])->toBe("{$this->project}_sail-pgsql")
+        ->and($this->shell->copies[0]['to'])->toBe("{$this->project}-web_sail-pgsql");
+
+    foreach ($sourceContainers as $container) {
+        expect($this->shell->copies[0]['states'][$container])->toBe('paused')
+            ->and($this->shell->containers[$container]['state'])->toBe('running');
+    }
+});
+
+it('unpauses the source when the copy fails', function () {
+    $this->shell->failWhen = fn (array $command) => $command[0] === 'docker' && $command[1] === 'run';
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($result['error'])->toContain('Fake failure: docker run')
+        ->and($result['error'])->toContain('boom destroy web --force')
+        ->and($this->shell->containers["{$this->project}-pgsql-1"]['state'])->toBe('running')
+        ->and($this->shell->containers["{$this->project}-laravel.test-1"]['state'])->toBe('running');
+});
+
+it('refuses, before creating anything, when the compose project already has containers', function () {
+    // A sibling checkout named "<project>-web" owns this Compose project.
+    $this->shell->seed("{$this->project}-web");
+
+    [$code, $result, $output] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($output)->not->toContain('Pulling')
+        ->and($output)->not->toContain('Creating worktree')
+        ->and($result['error'])->toContain("Compose project {$this->project}-web already has containers")
+        ->and($this->shell->commandsContaining('sail create'))->toBe([])
+        ->and($this->shell->copies)->toBe([])
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse()
+        ->and(git($this->repo, 'branch', '--list', 'boom/web'))->toBe('');
+});
+
+it('refuses, before creating anything, when a boom volume already exists', function () {
+    $this->shell->volumes["{$this->project}-web_sail-pgsql"] = ['com.docker.compose.project' => "{$this->project}-web"];
+
+    [$code, $result, $output] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($output)->not->toContain('Pulling')
+        ->and($output)->not->toContain('Creating worktree')
+        ->and($result['error'])->toContain("Volume {$this->project}-web_sail-pgsql already exists")
+        ->and($this->shell->commandsContaining('sail create'))->toBe([])
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse();
+});
+
+it('refuses when the base compose file hardcodes volume names, and never copies a volume onto itself', function () {
+    $this->shell = new FakeShell;
+    $this->shell->hardcodedVolumes = ['sail-pgsql' => 'shared-pgsql'];
+    $this->shell->seed($this->project);
+    $this->app->instance(Shell::class, $this->shell);
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($result['error'])->toContain('hardcodes volume names')
+        ->and($this->shell->commandsContaining('sail create'))->toBe([])
+        ->and($this->shell->copies)->toBe([])
+        ->and(isset($this->shell->volumes['shared-pgsql']))->toBeTrue()
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse();
+});
+
+it('re-checks against the branch compose file and rolls back the worktree, branch and override', function () {
+    $this->shell->boomOnlyVolumeKeys = ['extra'];
+    $this->shell->volumes["{$this->project}-web_extra"] = [];
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($result['error'])->toContain("Volume {$this->project}-web_extra already exists")
+        ->and($this->shell->commandsContaining('sail create'))->toBe([])
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse()
+        ->and(file_exists("{$this->booms}/web.compose.yaml"))->toBeFalse()
+        ->and(is_dir($this->booms))->toBeFalse()
+        ->and(git($this->repo, 'branch', '--list', 'boom/web'))->toBe('');
+});
+
+it('destroys only resources carrying both boom labels', function () {
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+
+    // Something else that happens to use the same Compose project name.
+    $this->shell->containers['stranger-1'] = ['labels' => ['com.docker.compose.project' => "{$this->project}-web"], 'state' => 'running'];
+    $this->shell->volumes['stranger-data'] = ['com.docker.compose.project' => "{$this->project}-web"];
+    $this->shell->networks['stranger-net'] = ['com.docker.compose.project' => "{$this->project}-web"];
+
+    expect(Artisan::call('destroy', ['name' => 'web', '--force' => true]))->toBe(0)
+        ->and(array_keys($this->shell->containers))->toEqualCanonicalizing(['stranger-1', "{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"])
+        ->and(array_keys($this->shell->volumes))->toEqualCanonicalizing(['stranger-data', "{$this->project}_sail-pgsql"])
+        ->and(array_keys($this->shell->networks))->toEqualCanonicalizing(['stranger-net', "{$this->project}_sail"])
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse();
+});
+
+it('runs composer install and npm ci only when the boom lockfile differs', function (bool $composerDiffers, bool $npmDiffers) {
+    git($this->repo, 'checkout', '-q', '-b', 'alt');
+    if ($composerDiffers) {
+        put("{$this->repo}/composer.lock", "{\"v\": 2}\n");
+    }
+    if ($npmDiffers) {
+        put("{$this->repo}/package-lock.json", "{\"v\": 2}\n");
+    }
+    git($this->repo, 'commit', '-qam', 'locks', '--allow-empty');
+    git($this->repo, 'checkout', '-q', 'main');
+
+    expect(createBoom(['name' => 'web', '--from' => 'alt'])[0])->toBe(0)
+        ->and($this->shell->commandsContaining('composer install'))->toHaveCount($composerDiffers ? 1 : 0)
+        ->and($this->shell->commandsContaining('npm ci'))->toHaveCount($npmDiffers ? 1 : 0);
+})->with([
+    'neither differs' => [false, false],
+    'composer.lock differs' => [true, false],
+    'package-lock.json differs' => [false, true],
+    'both differ' => [true, true],
+]);
+
+it('copies from the source boom with --from-boom, pausing only that boom', function () {
+    expect(createBoom(['name' => 'src'])[0])->toBe(0);
+    $this->shell->copies = [];
+
+    expect(createBoom(['name' => 'dst', '--from-boom' => 'src'])[0])->toBe(0)
+        ->and($this->shell->copies)->toHaveCount(1)
+        ->and($this->shell->copies[0]['from'])->toBe("{$this->project}-src_sail-pgsql")
+        ->and($this->shell->copies[0]['to'])->toBe("{$this->project}-dst_sail-pgsql");
+
+    $states = $this->shell->copies[0]['states'];
+    expect($states["{$this->project}-src-pgsql-1"])->toBe('paused')
+        ->and($states["{$this->project}-src-laravel.test-1"])->toBe('paused')
+        ->and($states["{$this->project}-pgsql-1"])->toBe('running')
+        ->and($states["{$this->project}-laravel.test-1"])->toBe('running')
+        ->and($this->shell->containers["{$this->project}-src-pgsql-1"]['state'])->toBe('running');
+});
+
+it('skips npm ci when the boom branch has no package-lock.json', function () {
+    git($this->repo, 'checkout', '-q', '-b', 'no-npm-lock');
+    git($this->repo, 'rm', '-q', 'package-lock.json');
+    git($this->repo, 'commit', '-qm', 'drop npm lock');
+    git($this->repo, 'checkout', '-q', 'main');
+
+    expect(createBoom(['name' => 'web', '--from' => 'no-npm-lock'])[0])->toBe(0)
+        ->and(file_exists("{$this->booms}/web/package-lock.json"))->toBeFalse()
+        ->and($this->shell->commandsContaining('npm ci'))->toBe([]);
+});
+
+it('holds an exclusive per-source lock while it pauses and copies', function () {
+    $lockFile = sys_get_temp_dir()."/boom-{$this->project}.lock";
+    $lockedDuringCopy = null;
+    $this->shell->failWhen = function (array $command) use ($lockFile, &$lockedDuringCopy) {
+        if ($command[0] === 'docker' && $command[1] === 'run') {
+            $handle = fopen($lockFile, 'c');
+            $lockedDuringCopy = ! flock($handle, LOCK_EX | LOCK_NB);
+            fclose($handle);
+        }
+
+        return false;
+    };
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and($lockedDuringCopy)->toBeTrue();
+
+    $handle = fopen($lockFile, 'c');
+    expect(flock($handle, LOCK_EX | LOCK_NB))->toBeTrue();
+    fclose($handle);
+});
+
+it('neither pauses nor unpauses source containers that were already paused', function () {
+    foreach (array_keys($this->shell->containers) as $id) {
+        $this->shell->containers[$id]['state'] = 'paused';
+    }
+
+    [$code, , $output] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(0)
+        ->and($output)->not->toContain('Pausing')
+        ->and($this->shell->commandsContaining('docker pause'))->toBe([])
+        ->and($this->shell->commandsContaining('docker unpause'))->toBe([])
+        ->and($this->shell->copies)->toHaveCount(1)
+        ->and($this->shell->containers["{$this->project}-pgsql-1"]['state'])->toBe('paused');
+});
+
+it('refuses, before creating anything, when the compose file uses external volumes', function () {
+    $this->shell->externalVolumes = ['shared-db' => 'company-shared-db'];
+
+    [$code, $result, $output] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($result['error'])->toContain('external volumes (company-shared-db)')
+        ->and($output)->not->toContain('Creating worktree')
+        ->and($this->shell->commandsContaining('sail create'))->toBe([])
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse();
+});
+
+it('replaces a symlinked .env in the boom instead of writing through it', function () {
+    $shared = "{$this->root}/shared.env";
+    put($shared, $this->mainEnv);
+    unlink("{$this->repo}/.env");
+    symlink($shared, "{$this->repo}/.env");
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and(file_get_contents($shared))->toBe($this->mainEnv)
+        ->and(is_link("{$this->booms}/web/.env"))->toBeFalse()
+        ->and(file_get_contents("{$this->booms}/web/.env"))->toContain("APP_URL=https://web.{$this->project}.local");
+});
+
+it('rolls back the worktree and branch when writing the branch marker fails, reporting the original error', function () {
+    $this->shell->failWhen = fn (array $command) => in_array('branch.boom/web.boom', $command, true);
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($result['error'])->toStartWith('Fake failure: git -C')
+        ->and($result['error'])->toContain('branch.boom/web.boom')
+        ->and($result['error'])->not->toContain('Cleaning up also failed')
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse()
+        ->and(branchExists($this->repo, 'boom/web'))->toBeFalse();
+});
+
+it('attempts every rollback step and appends their failures to the original error', function () {
+    // Fail late (the override already exists) and make the first undo step fail too.
+    $this->shell->boomOnlyVolumeKeys = ['extra'];
+    $this->shell->volumes["{$this->project}-web_extra"] = [];
+    $this->shell->failWhen = fn (array $command) => in_array('worktree', $command, true) && in_array('remove', $command, true);
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($result['error'])->toStartWith("Volume {$this->project}-web_extra already exists")
+        ->and($result['error'])->toContain("Cleaning up also failed:\nFake failure: git -C {$this->repo} worktree remove --force")
+        // the branch step still ran, and failed only because the worktree still uses the branch
+        ->and($result['error'])->toContain("cannot delete branch 'boom/web' used by worktree")
+        // and the override step still ran
+        ->and(file_exists("{$this->booms}/web.compose.yaml"))->toBeFalse();
+});
+
+it('reports unexpected errors as a JSON error without a stack trace, and rethrows them with -v', function () {
+    $this->shell->failWhen = fn (array $command) => $command[0] === 'docker' && $command[1] === 'ps'
+        ? new ErrorException('Undefined array key 1')
+        : false;
+
+    expect(Artisan::call('list', ['--json' => true]))->toBe(1)
+        ->and(json_decode(Artisan::output(), true))->toBe(['error' => 'Undefined array key 1'])
+        ->and(fn () => Artisan::call('list', ['--json' => true, '--verbose' => true]))->toThrow(ErrorException::class);
+});
+
+/** A bare "origin" with main pushed, plus a commit on origin that the main checkout has not fetched. */
+function originAhead(string $root, string $repo): string
+{
+    git($root, 'clone', '-q', '--bare', $repo, "{$root}/origin.git");
+    git($repo, 'remote', 'add', 'origin', "{$root}/origin.git");
+    git($repo, 'fetch', '-q', 'origin');
+    git($root, 'clone', '-q', "{$root}/origin.git", "{$root}/other");
+    commitFile("{$root}/other", 'upstream.txt', 'from origin');
+    git("{$root}/other", 'push', '-q', 'origin', 'main');
+
+    return git("{$root}/other", 'rev-parse', 'HEAD');
+}
+
+it('fetches instead of pulling: branches from origin/<default> without touching the main checkout', function () {
+    $originTip = originAhead($this->root, $this->repo);
+    $localMain = git($this->repo, 'rev-parse', 'main');
+    $status = git($this->repo, 'status', '--porcelain');
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and(git($this->repo, 'rev-parse', 'main'))->toBe($localMain)
+        ->and(git($this->repo, 'status', '--porcelain'))->toBe($status)
+        ->and(file_exists("{$this->repo}/upstream.txt"))->toBeFalse()
+        ->and(git("{$this->booms}/web", 'rev-parse', 'HEAD'))->toBe($originTip)
+        ->and(file_exists("{$this->booms}/web/upstream.txt"))->toBeTrue()
+        ->and(fn () => git($this->repo, 'rev-parse', '--abbrev-ref', 'boom/web@{upstream}'))->toThrow(RuntimeException::class);
+});
+
+it('compares against origin/<default> when deciding whether the boom branch has unique commits', function () {
+    originAhead($this->root, $this->repo);
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+
+    // The boom branch holds origin's new commit, which local main lacks but origin/main has.
+    expect(Artisan::call('destroy', ['name' => 'web', '--force' => true]))->toBe(0)
+        ->and(branchExists($this->repo, 'boom/web'))->toBeFalse();
+});
+
+it('warns, and still creates the boom, when the project does not have aprivette/boom installed', function (?array $packages) {
+    if ($packages !== null) {
+        put("{$this->repo}/vendor/composer/installed.json", json_encode([
+            'packages' => array_map(fn (string $name) => ['name' => $name], $packages),
+        ]));
+    }
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(0)
+        ->and(is_dir("{$this->booms}/web"))->toBeTrue()
+        ->and($result['warnings'])->toHaveCount(1)
+        ->and($result['warnings'][0])->toContain('aprivette/boom is not installed')
+        ->toContain('pages will render blank over HTTPS')
+        ->toContain('`composer require --dev aprivette/boom`');
+})->with([
+    'other packages only' => [['laravel/sail', 'aprivette/boom-extras']],
+    'no installed.json' => [null],
+]);
+
+it('does not warn about the package when the project has aprivette/boom installed', function () {
+    put("{$this->repo}/vendor/composer/installed.json", json_encode([
+        'packages' => [['name' => 'laravel/sail'], ['name' => 'aprivette/boom']],
+    ]));
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(0)
+        ->and($result['warnings'])->toBe([]);
+});
+
+it('refuses a project whose directory name is not a valid compose project name and domain label', function (string $dirName) {
+    $repo = "{$this->root}/{$dirName}";
+    put("{$repo}/vendor/bin/sail", '');
+    put("{$repo}/compose.yaml", "services: {}\n");
+    git($repo, 'init', '-q', '-b', 'main');
+    chdir($repo);
+
+    expect(Artisan::call('list', ['--json' => true]))->toBe(1)
+        ->and(json_decode(Artisan::output(), true)['error'])
+        ->toBe("The project directory name \"{$dirName}\" cannot be used: boom uses it as a Compose project name and a .local domain label, so it may only contain letters, digits and dashes, must start and end with a letter or digit, and be at most 63 characters.");
+})->with(['site.com', 'My Project', 'snake_case', 'trailing-', '64 characters' => str_repeat('a', 64)]);
+
+it('accepts a project directory name of exactly 63 characters', function () {
+    $dirName = str_repeat('a', 63);
+    $repo = "{$this->root}/{$dirName}";
+    put("{$repo}/vendor/bin/sail", '');
+    put("{$repo}/compose.yaml", "services: {}\n");
+    git($repo, 'init', '-q', '-b', 'main');
+    chdir($repo);
+
+    expect(Artisan::call('list', ['--json' => true]))->toBe(0)
+        ->and(json_decode(Artisan::output(), true))->toBe(['project' => $dirName, 'booms' => []]);
+});

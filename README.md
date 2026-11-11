@@ -1,0 +1,118 @@
+# boom
+
+`boom` creates and manages **booms**: isolated Laravel Sail instances of a project. Each boom has its own git worktree, containers, volumes, domain and copy of the data, so humans and agents can work in parallel without sharing a database, Redis or browser driver.
+
+boom is a Composer package, shaped like Laravel Pint: it ships a prebuilt PHAR as its `bin`, plus a small service provider that makes each boom work over OrbStack's HTTPS with no changes to the project's code.
+
+Requirements: macOS (APFS), [OrbStack](https://orbstack.dev), PHP 8.3+ on the host, git, and a Laravel 11, 12 or 13 Sail project with `vendor/bin/sail` installed. The project's directory name becomes a Compose project name and a `.local` domain label, so it may only contain letters, digits and dashes, starting and ending with a letter or digit (e.g. `my-app`, not `site.com` or `My Project`).
+
+## Install the package in each project
+
+OrbStack terminates HTTPS and forwards plain HTTP to the container. Unless the app trusts that proxy, Laravel generates `http://` asset, route and redirect URLs, and the browser blocks them as mixed content: the page renders blank. The package's service provider fixes this inside booms only, so every project that uses boom must require it.
+
+boom is installed from its GitHub repository. Add the repository to the project's `composer.json`:
+
+```json
+"repositories": [
+    {
+        "type": "vcs",
+        "url": "https://github.com/aprivette/boom"
+    }
+]
+```
+
+or run `composer config repositories.boom vcs https://github.com/aprivette/boom`. Then require it as a dev dependency and commit both files:
+
+```sh
+composer require --dev aprivette/boom
+```
+
+What the package adds to the project:
+
+- `vendor/bin/boom`, the CLI.
+- `Boom\Laravel\BoomServiceProvider`, registered by package discovery, with `config/boom.php` (`'name' => env('BOOM_NAME')`). `boom create` writes `BOOM_NAME=<name>` into each boom's `.env`. When `boom.name` is set and the app environment is `local`, the provider sets `trustedproxy.proxies` to `*`, which Laravel's `TrustProxies` middleware reads on every request. In every other case, including the main checkout and production, it does nothing. A proxy list the app sets itself with `$middleware->trustProxies(at: ...)` takes precedence.
+- Laravel Boost guidelines and a `boom-environments` skill. Run `php artisan boost:update` (or `boost:install`) to pick them up.
+
+`boom create` warns, and carries on, when the project does not have `aprivette/boom` installed.
+
+## Install the CLI on your PATH (optional)
+
+Inside a project that requires the package, `vendor/bin/boom` works from the main checkout and from every boom. To run plain `boom` anywhere, build and link it from a clone of this repository:
+
+```sh
+make install            # builds builds/boom-dev (PHAR) and symlinks it to ~/.local/bin/boom
+make install PREFIX=/usr/local/bin
+```
+
+`~/.local/bin` must be on your `PATH`.
+
+## Quick start
+
+```sh
+cd ~/Projects/my-app
+boom create --ticket ABC-123       # worktree ../my-app.booms/abc-123, branch abc-123
+open https://abc-123.my-app.local
+cd ../my-app.booms/abc-123
+./vendor/bin/sail artisan test     # plain Sail works inside the boom
+boom destroy abc-123
+```
+
+## Commands
+
+Run every command from inside a Sail project: its main checkout or any of its booms. Every command accepts `--json`. In JSON mode stdout holds exactly one JSON document (`{"error": "..."}` on failure, exit code 1); progress always goes to stderr.
+
+| Command | What it does |
+| --- | --- |
+| `boom create [<name>] [--ticket ABC-123] [--from <ref>] [--from-boom <name>]` | Create a boom. The name defaults to the lowercased ticket ID. |
+| `boom list` | List the project's booms with branch, status and URL. |
+| `boom info <name>` | Path, URL, DB host, branch and status. |
+| `boom up <name>` | Start the boom's containers. |
+| `boom down <name>` | Stop and remove the boom's containers. Volumes are kept. |
+| `boom destroy <name> [--force]` | Remove containers, volumes and worktree. Refuses on uncommitted changes unless `--force`. |
+
+## What `boom create` does
+
+1. Fetches the default branch from origin (`git fetch origin <default>`; nothing local is pulled, merged or checked out) and adds a worktree at `../<project>.booms/<name>` on a new branch started from `origin/<default>` (the local default branch when there is no origin), with no upstream. The branch is `boom/<name>`; with `--ticket ABC-123`, `abc-123`, or `abc-123-<name>` when a name is also given. `--from <ref>` branches from that ref instead and fetches nothing.
+2. Clones every gitignored file and directory of the main checkout (`vendor`, `node_modules`, `.env`, `public/build`, ...) with APFS copy-on-write `cp -c`. `storage/logs`, `public/hot` (booms serve built assets only) and `bootstrap/cache` (a cached config would make the boom ignore its own `.env`; Laravel rebuilds the rest on boot) are skipped.
+3. Writes `../<project>.booms/<name>.compose.yaml`, an override that removes every published host port, sets `dev.boom.project` / `dev.boom.name` labels and gives the app service the OrbStack domain `<ticket-or-name>.<project>.local` (HTTPS is automatic).
+4. Rewrites the boom's `.env`: `APP_URL`, `COMPOSE_PROJECT_NAME=<project>-<name>`, `COMPOSE_FILE` (so plain `./vendor/bin/sail` works in the boom), `BOOM_NAME=<name>` (read by the package's service provider) and, when present, `SESSION_DOMAIN` and `SANCTUM_STATEFUL_DOMAINS`.
+5. Raw-copies every named volume from the main checkout (or `--from-boom <name>`). The source's running containers are paused during the copy and unpaused on every exit path, including errors and Ctrl-C. Missing source volumes start empty with a warning.
+6. Starts the boom. If `composer.lock` differs from the main checkout it runs `composer install` in the container with `~/.composer/auth.json` passed as `COMPOSER_AUTH`; if `package-lock.json` differs it runs `npm ci`. It then warns when the boom's `vendor/composer/installed.json` does not list `aprivette/boom`.
+
+The database and other services are reachable from the host through OrbStack container domains, e.g. `pgsql.<project>-<name>.orb.local` (shown by `boom info`). No host ports are published, so booms never collide with each other or with the main checkout.
+
+`create` refuses before touching anything when the boom's Compose project `<project>-<name>` already has containers or volumes (for example a sibling checkout named `<project>-<name>`), when another boom already uses the domain, or when the compose file uses `external: true` volumes or hardcodes volume `name:`s, either of which would make the boom share the source's data. If the boom's branch defines different volumes, the check is repeated after the worktree exists, and the worktree, branch and override are removed again on refusal.
+
+There is no state file: booms are derived from `git worktree list` and the `dev.boom.*` Docker labels.
+
+## `boom destroy`
+
+Removes the boom's containers, volumes, networks, worktree and compose override. Only Docker resources carrying both `dev.boom.project` and `dev.boom.name` labels are removed, never anything that merely shares the Compose project name. It refuses when the worktree has uncommitted or untracked changes unless `--force` is given.
+
+`boom create` marks the branch it makes (`git config branch.<branch>.boom <name>`). Destroy finds the boom's branch by that marker, not by what the worktree has checked out, and deletes it only when it has no commits that are not already in `origin/<default>` (the local default branch without an origin; checked with `git cherry`); otherwise it is kept, reported and unmarked. Any other branch, such as `main` checked out inside the boom, is never deleted.
+
+## Using booms from an agent
+
+With Laravel Boost, the package's guideline tells agents what a boom is, to stay inside one when they are in it, and how to create one with `--json`; the `boom-environments` skill holds the full workflow. Whether agents must use booms is up to you: say so in your own instructions or the project's `CLAUDE.md`.
+
+`boom create --json` prints the boom's `path`, `url`, `db_host`, `branch` and any `warnings`. On failure every command exits 1 and, with `--json`, prints `{"error": "..."}`. A failed `create` may leave a partial boom behind; the error says so and names the `boom destroy <name> --force` to remove it.
+
+## Releases
+
+The released PHAR, `builds/boom`, is written only by the **Release** workflow (`.github/workflows/release.yml`). Run it with a version such as `1.0.0`: it builds `builds/boom` on PHP 8.3, commits it to `main` as `Release v1.0.0` (with `git add -f`; from then on `builds/boom` is tracked), tags `v1.0.0`, pushes and creates the GitHub release. Local builds (`make build`, `make install`) go to `builds/boom-dev`, which stays gitignored, so they never touch the released PHAR. Projects get a new release with `composer update aprivette/boom`.
+
+If the commit and tag were pushed but the GitHub release is missing, rerunning the workflow refuses the existing tag; create the release with `gh release create v1.0.0 --title v1.0.0 --generate-notes --verify-tag` (with the real version).
+
+## Development
+
+```sh
+make test     # Pest, including the docker group (needs OrbStack running)
+make lint     # Pint
+make build    # PHAR only, into builds/boom-dev
+```
+
+CI (`.github/workflows/ci.yml`) runs Pint and Pest on macOS for pushes and pull requests, excluding the `docker` group.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

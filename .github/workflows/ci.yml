@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    # The suite clones files with APFS copy-on-write (`cp -c`), so it needs macOS.
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.3'
+          tools: composer:v2
+          coverage: none
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Pint
+        run: vendor/bin/pint --test
+
+      # Tests in the docker group need a running Docker daemon, which macOS runners do not have.
+      - name: Pest
+        run: vendor/bin/pest --exclude-group=docker
+
+  # builds/boom changes only in release commits. A local `make build` rewrites the
+  # tracked file, so refuse pull requests that would commit an unreleased PHAR.
+  release-build-unchanged:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: builds/boom matches main
+        run: |
+          if ! git diff --quiet origin/main...HEAD -- builds/boom; then
+            echo "::error::This pull request changes builds/boom. Only the Release workflow may change it: run 'git checkout origin/main -- builds/boom' (or 'git rm --cached builds/boom' before the first release)."
+            exit 1
+          fi
