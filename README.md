@@ -10,22 +10,13 @@ Requirements: macOS (APFS), [OrbStack](https://orbstack.dev), PHP 8.3+ on the ho
 
 OrbStack terminates HTTPS and forwards plain HTTP to the container. Unless the app trusts that proxy, Laravel generates `http://` asset, route and redirect URLs, and the browser blocks them as mixed content: the page renders blank. The package's service provider fixes this inside booms only, so every project that uses boom must require it.
 
-boom is installed from its GitHub repository. Add the repository to the project's `composer.json`:
-
-```json
-"repositories": [
-    {
-        "type": "vcs",
-        "url": "https://github.com/aprivette/boom"
-    }
-]
-```
-
-or run `composer config repositories.boom vcs https://github.com/aprivette/boom`. Then require it as a dev dependency and commit both files:
+Require [`aprivette/boom`](https://packagist.org/packages/aprivette/boom) from Packagist as a dev dependency, and commit `composer.json` and `composer.lock`:
 
 ```sh
 composer require --dev aprivette/boom
 ```
+
+If the project still has a `vcs` entry for `https://github.com/aprivette/boom` under `repositories` in its `composer.json`, remove it; it is no longer needed.
 
 What the package adds to the project:
 
