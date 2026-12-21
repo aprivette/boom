@@ -113,6 +113,8 @@ it('shows the output of the long sail steps live and never cuts a volume copy sh
         ->and(array_filter($this->shell->live, fn (string $command) => str_contains($command, ' config ')))->toBe([])
         ->and($this->shell->unbounded)->toHaveCount(1)
         ->and($this->shell->unbounded[0])->toStartWith('docker run --rm');
+});
+
 it('never clones a nested git worktree or any other ignored directory whose .git points elsewhere', function () {
     file_put_contents("{$this->repo}/.git/info/exclude", "/.agents\n");
 
@@ -162,6 +164,7 @@ it('clones the ignored files of one directory with a single cp', function () {
         ->and(file_get_contents("{$views}/7.php"))->toBe('view 7')
         ->and(array_filter($this->shell->cp, fn (array $command) => end($command) === "{$views}/"))->toHaveCount(1);
 });
+
 it('does not start the services boom.json skips, and leaves the volumes it names empty', function () {
     $this->shell->services = ['laravel.test', 'pgsql', 'valkey', 'scheduler', 'worker'];
     $this->shell->volumeKeys = ['sail-pgsql', 'sail-valkey', 'sail-worker'];
