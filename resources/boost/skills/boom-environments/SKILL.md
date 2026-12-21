@@ -26,6 +26,15 @@ vendor/bin/boom create login-fix --ticket ABC-123 --json   # name login-fix, bra
 - `--from-boom <name>` copies data from another boom instead of the main checkout.
 - Names are lowercase letters, digits and dashes.
 
+### It takes minutes
+
+`create` usually runs for several minutes: it creates containers (pulling or building images when needed), copies every data volume, starts the containers, installs dependencies when a lock file differs, and waits up to 60 seconds for the URL to answer. It runs in the foreground and exits when the boom is ready; it leaves no process behind.
+
+- Give it a timeout of at least 10 minutes, or run it in the background and wait for it to exit.
+- Progress is written to stderr as it happens: one `-> step` line per step, plus the live output of Docker, Composer and npm. Piping the command through `tail` or `head` hides all of it until the command exits, which looks like a hang.
+- A step that prints nothing for 10 minutes is stopped and reported as an error. The volume copy is the exception: it is silent for as long as the data takes to copy.
+- If the command was cut off before it printed its JSON, do not run `create` again: it refuses because the name is taken. Run `vendor/bin/boom info <name> --json` to see whether the boom exists and its `status`. A boom that was interrupted mid-create is incomplete: remove it with `vendor/bin/boom destroy <name> --force` and create it again.
+
 The result:
 
 ```json

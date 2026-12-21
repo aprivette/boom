@@ -25,4 +25,16 @@ class BoomException extends RuntimeException
             implode("\n", $lines),
         ));
     }
+
+    /**
+     * @param  list<string>  $command
+     */
+    public static function commandStalled(array $command, int $seconds): self
+    {
+        return new self(sprintf(
+            'Command printed nothing for %d seconds and was stopped: %s',
+            $seconds,
+            implode(' ', $command),
+        ));
+    }
 }

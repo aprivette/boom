@@ -24,6 +24,12 @@ class FakeShell extends Shell
     /** @var list<list<string>> every docker and sail command, in order */
     public array $log = [];
 
+    /** @var list<string> commands run with their output shown live */
+    public array $live = [];
+
+    /** @var list<string> commands run without an idle timeout */
+    public array $unbounded = [];
+
     /** @var list<array{from: string, to: string, states: array<string, string>}> volume copies with all container states at that moment */
     public array $copies = [];
 
@@ -53,8 +59,15 @@ class FakeShell extends Shell
      */
     public ?Closure $failWhen = null;
 
-    public function run(array $command, ?string $cwd = null, array $env = []): string
+    public function run(array $command, ?string $cwd = null, array $env = [], bool $live = false, ?int $idleTimeout = self::IDLE_TIMEOUT): string
     {
+        if ($live) {
+            $this->live[] = implode(' ', $command);
+        }
+        if ($idleTimeout === null) {
+            $this->unbounded[] = implode(' ', $command);
+        }
+
         $failure = $this->failWhen === null ? false : ($this->failWhen)($command);
         if ($failure instanceof \Throwable) {
             throw $failure;
@@ -64,7 +77,7 @@ class FakeShell extends Shell
         }
 
         if (! $this->isDocker($command)) {
-            return parent::run($command, $cwd, $env);
+            return parent::run($command, $cwd, $env, $live, $idleTimeout);
         }
 
         $this->log[] = $command;

@@ -61,6 +61,8 @@ boom destroy abc-123
 
 Run every command from inside a Sail project: its main checkout or any of its booms. Every command accepts `--json`. In JSON mode stdout holds exactly one JSON document (`{"error": "..."}` on failure, exit code 1); progress always goes to stderr.
 
+`create` takes several minutes. Each step is announced on stderr and the output of Docker, Composer and npm is shown as it arrives. A step that prints nothing for 10 minutes is stopped with an error; the volume copy is exempt, because it is silent for as long as the data takes to copy.
+
 | Command | What it does |
 | --- | --- |
 | `boom create [<name>] [--ticket ABC-123] [--from <ref>] [--from-boom <name>]` | Create a boom. The name defaults to the lowercased ticket ID. |
