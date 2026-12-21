@@ -61,6 +61,8 @@ boom destroy abc-123
 
 Run every command from inside a Sail project: its main checkout or any of its booms. Every command accepts `--json`. In JSON mode stdout holds exactly one JSON document (`{"error": "..."}` on failure, exit code 1); progress always goes to stderr.
 
+`create` takes several minutes. Each step is announced on stderr and the output of Docker, Composer and npm is shown as it arrives. A step that prints nothing for 10 minutes is stopped with an error; the volume copy is exempt, because it is silent for as long as the data takes to copy.
+
 | Command | What it does |
 | --- | --- |
 | `boom create [<name>] [--ticket ABC-123] [--from <ref>] [--from-boom <name>]` | Create a boom. The name defaults to the lowercased ticket ID. |
@@ -78,6 +80,8 @@ Run every command from inside a Sail project: its main checkout or any of its bo
 4. Rewrites the boom's `.env`: `APP_URL`, `COMPOSE_PROJECT_NAME=<project>-<name>`, `COMPOSE_FILE` (so plain `./vendor/bin/sail` works in the boom), `BOOM_NAME=<name>` (read by the package's service provider) and, when present, `SESSION_DOMAIN` and `SANCTUM_STATEFUL_DOMAINS`.
 5. Raw-copies every named volume from the main checkout (or `--from-boom <name>`). The source's running containers are paused during the copy and unpaused on every exit path, including errors and Ctrl-C. Missing source volumes start empty with a warning.
 6. Starts the boom. If `composer.lock` differs from the main checkout it runs `composer install` in the container with `~/.composer/auth.json` passed as `COMPOSER_AUTH`; if `package-lock.json` differs it runs `npm ci`. It then warns when the boom's `vendor/composer/installed.json` does not list `aprivette/boom`.
+
+Because `APP_URL` in the boom's `.env` is the boom's HTTPS domain, tests that depend on the request host can pass in the main checkout and fail in a boom. A project with such tests should pin the value in `phpunit.xml` (`<env name="APP_URL" value="http://localhost"/>`), so the suite does not depend on `.env`.
 
 The database and other services are reachable from the host through OrbStack container domains, e.g. `pgsql.<project>-<name>.orb.local` (shown by `boom info`). No host ports are published, so booms never collide with each other or with the main checkout.
 

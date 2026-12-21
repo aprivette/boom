@@ -12,23 +12,25 @@ use Boom\Support\Shell;
  */
 class Docker
 {
-    public const COPY_IMAGE = 'alpine:latest';
+    public const COPY_IMAGE = 'alpine:3.24';
 
     public function __construct(private readonly Shell $shell) {}
 
     /**
      * Run Sail in $dir. SAIL_SKIP_CHECKS stops Sail from running `compose down`
-     * on a project whose app container has exited.
+     * on a project whose app container has exited. With $live, its output is
+     * shown as it arrives: these are the steps that pull, build and install.
      *
      * @param  list<string>  $args
      * @param  array<string, string>  $env
      */
-    public function sail(string $dir, array $args, array $env = []): string
+    public function sail(string $dir, array $args, array $env = [], bool $live = true): string
     {
         return $this->shell->run(
             [$dir.'/vendor/bin/sail', ...$args],
             $dir,
             ['SAIL_SKIP_CHECKS' => '1', ...$env],
+            live: $live,
         );
     }
 
@@ -47,7 +49,7 @@ class Docker
             array_push($args, '-f', $file);
         }
 
-        $config = json_decode($this->sail($dir, [...$args, 'config', '--format', 'json']), true, flags: JSON_THROW_ON_ERROR);
+        $config = json_decode($this->sail($dir, [...$args, 'config', '--format', 'json'], live: false), true, flags: JSON_THROW_ON_ERROR);
 
         return [
             'name' => $config['name'],
@@ -179,13 +181,15 @@ class Docker
             throw new BoomException("Refusing to copy volume {$from} onto itself: that would empty it.");
         }
 
+        // cp prints nothing however long it runs, and stopping a large copy halfway
+        // would leave a broken boom: no idle timeout here.
         $this->shell->run([
             'docker', 'run', '--rm',
             '-v', "{$from}:/from:ro",
             '-v', "{$to}:/to",
             self::COPY_IMAGE,
             'sh', '-c', 'find /to -mindepth 1 -delete && cp -a /from/. /to/',
-        ]);
+        ], idleTimeout: null);
     }
 
     /**

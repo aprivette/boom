@@ -104,6 +104,17 @@ it('wires the worktree, .env, override and cloned files', function () {
     expect(git($this->repo, 'config', '--get', 'branch.abc-7-web.boom'))->toBe('web');
 });
 
+it('shows the output of the long sail steps live and never cuts a volume copy short', function () {
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+
+    $sail = "{$this->root}/{$this->project}.booms/web/vendor/bin/sail";
+
+    expect($this->shell->live)->toContain("{$sail} create", "{$sail} up -d")
+        ->and(array_filter($this->shell->live, fn (string $command) => str_contains($command, ' config ')))->toBe([])
+        ->and($this->shell->unbounded)->toHaveCount(1)
+        ->and($this->shell->unbounded[0])->toStartWith('docker run --rm');
+});
+
 it('copies every volume while all running source containers are paused, then unpauses them', function () {
     expect(createBoom(['name' => 'web'])[0])->toBe(0);
 
