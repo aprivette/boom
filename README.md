@@ -76,14 +76,14 @@ Run every command from inside a Sail project: its main checkout or any of its bo
 2. Clones every gitignored file and directory of the main checkout (`vendor`, `node_modules`, `.env`, `public/build`, ...) with APFS copy-on-write `cp -c`. `storage/logs`, `public/hot` (booms serve built assets only) and `bootstrap/cache` (a cached config would make the boom ignore its own `.env`; Laravel rebuilds the rest on boot) are skipped.
 3. Writes `../<project>.booms/<name>.compose.yaml`, an override that removes every published host port, sets `dev.boom.project` / `dev.boom.name` labels and gives the app service the OrbStack domain `<ticket-or-name>.<project>.local` (HTTPS is automatic).
 4. Rewrites the boom's `.env`: `APP_URL`, `COMPOSE_PROJECT_NAME=<project>-<name>`, `COMPOSE_FILE` (so plain `./vendor/bin/sail` works in the boom), `BOOM_NAME=<name>` (read by the package's service provider) and, when present, `SESSION_DOMAIN` and `SANCTUM_STATEFUL_DOMAINS`.
-5. Raw-copies every named volume from the main checkout (or `--from-boom <name>`). The source's running containers are paused during the copy and unpaused on every exit path, including errors and Ctrl-C. Missing source volumes start empty with a warning.
+5. Raw-copies every named volume from the main checkout (or `--from-boom <name>`). The source's running containers are paused during the copy and unpaused on every exit path, including errors and Ctrl-C. If `create` is killed outright during the copy (`kill -9`, or an agent harness timing out), it cannot unpause anything itself: the next boom command you run, of any kind and in any project, unpauses those containers and says so. Until then, `docker unpause <container>` does the same by hand. Missing source volumes start empty with a warning.
 6. Starts the boom. If `composer.lock` differs from the main checkout it runs `composer install` in the container with `~/.composer/auth.json` passed as `COMPOSER_AUTH`; if `package-lock.json` differs it runs `npm ci`. It then warns when the boom's `vendor/composer/installed.json` does not list `aprivette/boom`.
 
 The database and other services are reachable from the host through OrbStack container domains, e.g. `pgsql.<project>-<name>.orb.local` (shown by `boom info`). No host ports are published, so booms never collide with each other or with the main checkout.
 
 `create` refuses before touching anything when the boom's Compose project `<project>-<name>` already has containers or volumes (for example a sibling checkout named `<project>-<name>`), when another boom already uses the domain, or when the compose file uses `external: true` volumes or hardcodes volume `name:`s, either of which would make the boom share the source's data. If the boom's branch defines different volumes, the check is repeated after the worktree exists, and the worktree, branch and override are removed again on refusal.
 
-There is no state file: booms are derived from `git worktree list` and the `dev.boom.*` Docker labels.
+Nothing about booms is stored: they are derived from `git worktree list` and the `dev.boom.*` Docker labels. The only file boom keeps is a lock in the system temp directory while a volume copy runs, which lists the containers paused for that copy and is emptied when they run again.
 
 ## `boom destroy`
 

@@ -167,6 +167,18 @@ class Docker
         }
     }
 
+    /**
+     * Which of $ids are paused right now. Containers that no longer exist are
+     * simply not among them.
+     *
+     * @param  list<string>  $ids
+     * @return list<string>
+     */
+    public function stillPaused(array $ids): array
+    {
+        return array_values(array_intersect($ids, $this->ids(['docker', 'ps', '-q', '--filter', 'status=paused'])));
+    }
+
     public function volumeExists(string $volume): bool
     {
         return $this->shell->succeeds(['docker', 'volume', 'inspect', $volume]);
