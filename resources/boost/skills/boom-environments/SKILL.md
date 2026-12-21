@@ -25,6 +25,7 @@ vendor/bin/boom create login-fix --ticket ABC-123 --json   # name login-fix, bra
 - `--from <ref>` branches from that ref instead of the freshly fetched default branch.
 - `--from-boom <name>` copies data from another boom instead of the main checkout.
 - Names are lowercase letters, digits and dashes.
+- A project can commit a `boom.json` listing `skip_services` (for example a scheduler or queue worker) and `empty_volumes` (for example the queue's data). A boom does not start those services and starts those volumes empty, so do not expect scheduled tasks or queued jobs to run in it unless you start the service yourself: `./vendor/bin/sail --profile boom-skipped up -d <service>`.
 
 The result:
 

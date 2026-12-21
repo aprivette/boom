@@ -104,6 +104,57 @@ it('wires the worktree, .env, override and cloned files', function () {
     expect(git($this->repo, 'config', '--get', 'branch.abc-7-web.boom'))->toBe('web');
 });
 
+it('does not start the services boom.json skips, and leaves the volumes it names empty', function () {
+    $this->shell->services = ['laravel.test', 'pgsql', 'valkey', 'scheduler', 'worker'];
+    $this->shell->volumeKeys = ['sail-pgsql', 'sail-valkey', 'sail-worker'];
+    $this->shell->volumeOwners = ['sail-worker' => 'worker'];
+    $this->shell->seed($this->project);
+    commitFile($this->repo, 'boom.json', json_encode(['skip_services' => ['scheduler', 'worker'], 'empty_volumes' => ['sail-valkey']]));
+
+    [$code, , $output] = createBoom(['name' => 'web']);
+    $boom = "{$this->project}-web";
+
+    expect($code)->toBe(0)
+        ->and(file_get_contents("{$this->booms}/web.compose.yaml"))
+        ->toContain("  \"scheduler\":\n    profiles: [\"boom-skipped\"]\n")
+        ->toContain("  \"worker\":\n    profiles: [\"boom-skipped\"]\n")
+        ->not->toContain("  \"valkey\":\n    profiles:");
+
+    // Started: everything but the skipped services.
+    expect(array_keys(array_filter($this->shell->containers, fn (array $c) => $c['labels']['com.docker.compose.project'] === $boom)))
+        ->toEqualCanonicalizing(["{$boom}-laravel.test-1", "{$boom}-pgsql-1", "{$boom}-valkey-1"]);
+
+    // Copied: only the database. The queue volume exists but starts empty, and the
+    // volume only a skipped service mounts is never created or copied.
+    expect(array_column($this->shell->copies, 'to'))->toBe(["{$boom}_sail-pgsql"])
+        ->and($this->shell->volumes)->toHaveKey("{$boom}_sail-valkey")
+        ->and($this->shell->volumes)->not->toHaveKey("{$boom}_sail-worker")
+        ->and($output)->toContain('scheduler, worker')
+        ->and($output)->toContain('sail-valkey');
+});
+
+it('refuses a boom.json it cannot follow and rolls back', function (string $json, string $error) {
+    $this->shell->dependsOn = ['laravel.test' => ['pgsql']];
+    commitFile($this->repo, 'boom.json', $json);
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($result['error'])->toContain($error)
+        ->and($this->shell->commandsContaining('sail create'))->toBe([])
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse()
+        ->and(file_exists("{$this->booms}/web.compose.yaml"))->toBeFalse()
+        ->and(git($this->repo, 'branch', '--list', 'boom/web'))->toBe('');
+})->with([
+    'unknown service' => ['{"skip_services": ["schedular"]}', 'skip_services names "schedular", which is not a service of this project (laravel.test, pgsql)'],
+    'the app service' => ['{"skip_services": ["laravel.test"]}', 'skip_services names the app service "laravel.test"'],
+    'a dependency of a started service' => ['{"skip_services": ["pgsql"]}', 'Service "laravel.test" depends on "pgsql", which boom.json says not to start'],
+    'unknown volume' => ['{"empty_volumes": ["sail-redis"]}', 'empty_volumes names "sail-redis", which is not a volume of this project (sail-pgsql)'],
+    'unknown key' => ['{"skip": ["pgsql"]}', 'boom.json has an unknown key "skip"'],
+    'not a list of names' => ['{"skip_services": "scheduler"}', 'skip_services in boom.json must be a list of names'],
+    'invalid json' => ['{oops', 'boom.json is not valid JSON'],
+]);
+
 it('copies every volume while all running source containers are paused, then unpauses them', function () {
     expect(createBoom(['name' => 'web'])[0])->toBe(0);
 
