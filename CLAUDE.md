@@ -39,7 +39,8 @@ A Pint-style Composer package (`aprivette/boom`) that ships two things: a Larave
 - `--json` mode prints exactly one JSON document to stdout; progress goes to stderr.
 - `.env` writes go through `EnvFile::set` (quoted when needed, temp file + `rename()` so symlinks are replaced, not written through).
 - All subprocess input goes through argument arrays, never a shell string.
-- The service provider changes `trustedproxy.proxies` only when `boom.name` is set and the environment is `local`. Everywhere else it does nothing.
+- The service provider changes `trustedproxy.proxies` only when `boom.name` is set and the environment is `local`. Its only other effect is registering the `boom-skill` publish tag when running in the console, which does nothing until someone runs `vendor:publish` with it.
+- The skill and guideline never tell agents to read `.env`: projects may deny that.
 
 ## Conventions
 

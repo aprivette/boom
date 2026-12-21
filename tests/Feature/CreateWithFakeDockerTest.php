@@ -645,6 +645,27 @@ it('does not warn about the package when the project has aprivette/boom installe
         ->and($result['warnings'])->toBe([]);
 });
 
+it('warns that the CLI is the last release when the package is installed from a development branch', function (string $version) {
+    put("{$this->repo}/vendor/composer/installed.json", json_encode([
+        'packages' => [['name' => 'aprivette/boom', 'version' => $version]],
+    ]));
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(0)
+        ->and($result['warnings'])->toHaveCount(1)
+        ->and($result['warnings'][0])->toContain("installed from a development branch ({$version})")
+        ->toContain('last released build');
+})->with(['dev-main', 'dev-feature/x', '1.x-dev']);
+
+it('does not warn about the CLI version on a tagged release', function (string $version) {
+    put("{$this->repo}/vendor/composer/installed.json", json_encode([
+        'packages' => [['name' => 'aprivette/boom', 'version' => $version]],
+    ]));
+
+    expect(createBoom(['name' => 'web'])[1]['warnings'])->toBe([]);
+})->with(['1.0.0', 'v1.2.3', '2.0.0-beta.1', '1.0.0-dev.1']);
+
 it('refuses a project whose directory name is not a valid compose project name and domain label', function (string $dirName) {
     $repo = "{$this->root}/{$dirName}";
     put("{$repo}/vendor/bin/sail", '');

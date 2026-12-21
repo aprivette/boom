@@ -218,7 +218,12 @@ class Creator
 
         $this->installDependencies($project, $boom);
 
-        if (! self::hasPackage($boom->path())) {
+        $version = self::packageVersion($boom->path());
+        if ($version !== null && (str_starts_with($version, 'dev-') || str_ends_with($version, '-dev'))) {
+            $this->warn("aprivette/boom is installed from a development branch ({$version}), but `vendor/bin/boom` is always the last released build: changes made on that branch since the last release are not in this CLI. See `boom --version`.");
+        }
+
+        if ($version === null) {
             $this->warn('aprivette/boom is not installed in this project, so pages will render blank over HTTPS unless the app already trusts proxies: Laravel generates http:// URLs that the browser blocks. Install it with `composer require --dev aprivette/boom` (the boom README has the repository entry it needs).');
         }
 
@@ -373,7 +378,15 @@ class Creator
             };
 
             $previous = $this->trapSignals($unpause, "Interrupted. {$source['name']} was unpaused. Remove the partial boom with `boom destroy {$boom->name} --force`.");
-            register_shutdown_function($unpause);
+            // Last resort for an exit() elsewhere. Nothing can catch what a shutdown
+            // function throws, so a failure is printed, not thrown.
+            register_shutdown_function(function () use ($unpause): void {
+                try {
+                    $unpause();
+                } catch (Throwable $e) {
+                    fwrite(STDERR, $e->getMessage().PHP_EOL);
+                }
+            });
 
             try {
                 if ($paused !== []) {
@@ -460,19 +473,22 @@ class Creator
         }
     }
 
-    /** Whether Composer installed aprivette/boom (and so its service provider) in $dir. */
-    private static function hasPackage(string $dir): bool
+    /**
+     * The version Composer installed aprivette/boom (and so its service provider)
+     * at in $dir, e.g. "1.0.0" or "dev-main"; null when it is not installed.
+     */
+    private static function packageVersion(string $dir): ?string
     {
         $file = "{$dir}/vendor/composer/installed.json";
         $installed = is_file($file) ? json_decode((string) file_get_contents($file), true) : null;
 
         foreach ($installed['packages'] ?? [] as $package) {
             if (($package['name'] ?? null) === 'aprivette/boom') {
-                return true;
+                return (string) ($package['version'] ?? '');
             }
         }
 
-        return false;
+        return null;
     }
 
     /** True when the boom has the file and its content differs from the main checkout's. */
