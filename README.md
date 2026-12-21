@@ -31,7 +31,7 @@ What the package adds to the project:
 
 - `vendor/bin/boom`, the CLI.
 - `Boom\Laravel\BoomServiceProvider`, registered by package discovery, with `config/boom.php` (`'name' => env('BOOM_NAME')`). `boom create` writes `BOOM_NAME=<name>` into each boom's `.env`. When `boom.name` is set and the app environment is `local`, the provider sets `trustedproxy.proxies` to `*`, which Laravel's `TrustProxies` middleware reads on every request. In every other case, including the main checkout and production, it does nothing. A proxy list the app sets itself with `$middleware->trustProxies(at: ...)` takes precedence.
-- Laravel Boost guidelines and a `boom-environments` skill. Run `php artisan boost:update` (or `boost:install`) to pick them up. Without Boost, `vendor/bin/boom skill` writes the skill into `.claude/skills`; see [Using booms from an agent](#using-booms-from-an-agent).
+- Laravel Boost guidelines and a `boom-environments` skill. Run `php artisan boost:update` (or `boost:install`) to pick them up. Without Boost, `php artisan vendor:publish --tag=boom-skill` writes the skill into `.claude/skills`; see [Using booms from an agent](#using-booms-from-an-agent).
 
 `boom create` warns, and carries on, when the project does not have `aprivette/boom` installed.
 
@@ -71,7 +71,6 @@ Run every command from inside a Sail project: its main checkout or any of its bo
 | `boom up <name>` | Start the boom's containers. |
 | `boom down <name>` | Stop and remove the boom's containers. Volumes are kept. |
 | `boom destroy <name> [--force]` | Remove containers, volumes and worktree. Refuses on uncommitted changes unless `--force`. |
-| `boom skill` | Write the `boom-environments` agent skill into `.claude/skills` of the current checkout, for projects without Laravel Boost. |
 
 ## What `boom create` does
 
@@ -120,13 +119,23 @@ Removes the boom's containers, volumes, networks, worktree and compose override.
 
 With Laravel Boost, the package's guideline tells agents what a boom is, to stay inside one when they are in it, and how to create one with `--json`; the `boom-environments` skill holds the full workflow. Whether agents must use booms is up to you: say so in your own instructions or the project's `CLAUDE.md`.
 
-Without Laravel Boost, publish the skill into the project yourself:
+Without Laravel Boost, publish the skill into the project with the package's publish tag:
 
 ```sh
-vendor/bin/boom skill
+php artisan vendor:publish --tag=boom-skill --force
 ```
 
-It writes `.claude/skills/boom-environments/SKILL.md` from the installed package into the checkout it is run from (the main checkout or a boom), and touches nothing else in `.claude/skills`. The file is marked as generated: do not edit it, commit it, and run the command again after `composer update aprivette/boom` to replace it with the current version. The Boost guideline is not published this way; if you want its three lines in every agent session, copy them into the project's `CLAUDE.md` from `vendor/aprivette/boom/resources/boost/guidelines/core.blade.php`.
+It writes `.claude/skills/boom-environments/SKILL.md` from the installed package into the app it is run in (the main checkout or a boom; through Sail it is `./vendor/bin/sail artisan ...`), and touches nothing else in `.claude/skills`. `--force` is what lets it replace an earlier copy. The file says it is shipped by the package and how it is replaced: do not edit it, and commit it. To keep it current without remembering the command, add it to the project's `composer.json`, so every `composer update` republishes it:
+
+```json
+"scripts": {
+    "post-update-cmd": [
+        "@php artisan vendor:publish --tag=boom-skill --force"
+    ]
+}
+```
+
+This works on any installed version, including a branch such as `dev-main`, because it is part of the package's PHP and not of the CLI build. The Boost guideline is not published this way; if you want its three lines in every agent session, copy them into the project's `CLAUDE.md` from `vendor/aprivette/boom/resources/boost/guidelines/core.blade.php`.
 
 Agents never need to read `.env` to use booms: being inside `<project>.booms/<name>` is what makes a directory a boom, and `vendor/bin/boom list --json` lists every boom with its path.
 

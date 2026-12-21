@@ -4,6 +4,8 @@ description: 'Activate when creating, entering, inspecting or removing a boom (a
 license: MIT
 ---
 
+<!-- Shipped with the aprivette/boom package. Do not edit this copy: it is overwritten whenever the skill is published again, by Laravel Boost (`php artisan boost:update`) or by `php artisan vendor:publish --tag=boom-skill --force`. -->
+
 # Boom environments
 
 A boom is an isolated Laravel Sail instance of the project: a git worktree at `../<project>.booms/<name>` on its own branch, its own Compose project and volumes holding a copy of the main checkout's data, and an OrbStack HTTPS domain. Work in one boom never touches the main checkout or other booms.

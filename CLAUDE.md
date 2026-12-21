@@ -22,7 +22,6 @@ A Pint-style Composer package (`aprivette/boom`) that ships two things: a Larave
 - `app/Booms/Boom.php` - one boom: paths, compose project name, domain, URL, DB host.
 - `app/Booms/Creator.php` / `Destroyer.php` - the two multi-step workflows. All create/destroy logic lives here.
 - `app/Booms/BoomConfig.php` - the project's committed `boom.json` (`skip_services`, `empty_volumes`), read from the boom's checkout during `create` only. Skipped services become a Compose profile in the override, so nothing else needs to know about them.
-- `app/Booms/Skill.php` - `boom skill`: copies the installed package's skill into the current checkout's `.claude/skills`, with a generated notice. The skill and guideline must never tell agents to read `.env`.
 - `app/Booms/Docker.php` - every `docker` and `sail` call. `ComposeOverride.php` renders the per-boom override YAML. `EnvFile.php` reads and writes `.env`. `Worktree.php` parses `git worktree list`.
 - `app/Support/Shell.php` - the only place processes are spawned (Symfony Process, argument arrays only). Every process is stopped after 10 silent minutes except the volume copy; `live` commands (the Sail steps) forward their output to stderr. Tests replace it with `tests/Support/FakeShell.php`: real git and cp, in-memory Docker and Sail.
 - `app/Laravel/BoomServiceProvider.php` and `config/boom.php` - run inside users' Laravel apps, not in the CLI. They may only use what Laravel 11 to 13 provide; nothing from Laravel Zero or the CLI classes.
@@ -40,7 +39,8 @@ A Pint-style Composer package (`aprivette/boom`) that ships two things: a Larave
 - `--json` mode prints exactly one JSON document to stdout; progress goes to stderr.
 - `.env` writes go through `EnvFile::set` (quoted when needed, temp file + `rename()` so symlinks are replaced, not written through).
 - All subprocess input goes through argument arrays, never a shell string.
-- The service provider changes `trustedproxy.proxies` only when `boom.name` is set and the environment is `local`. Everywhere else it does nothing.
+- The service provider changes `trustedproxy.proxies` only when `boom.name` is set and the environment is `local`. Its only other effect is registering the `boom-skill` publish tag when running in the console, which does nothing until someone runs `vendor:publish` with it.
+- The skill and guideline never tell agents to read `.env`: projects may deny that.
 
 ## Conventions
 
