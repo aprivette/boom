@@ -378,7 +378,15 @@ class Creator
             };
 
             $previous = $this->trapSignals($unpause, "Interrupted. {$source['name']} was unpaused. Remove the partial boom with `boom destroy {$boom->name} --force`.");
-            register_shutdown_function($unpause);
+            // Last resort for an exit() elsewhere. Nothing can catch what a shutdown
+            // function throws, so a failure is printed, not thrown.
+            register_shutdown_function(function () use ($unpause): void {
+                try {
+                    $unpause();
+                } catch (Throwable $e) {
+                    fwrite(STDERR, $e->getMessage().PHP_EOL);
+                }
+            });
 
             try {
                 if ($paused !== []) {
