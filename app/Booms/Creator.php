@@ -171,6 +171,14 @@ class Creator
         $this->step('Writing compose override and .env');
         $baseFiles = $project->baseComposeFiles();
         $config = $this->docker->config($boom->path(), $baseFiles);
+
+        // From the boom's own checkout, like its compose file: the branch decides.
+        $settings = BoomConfig::load($boom->path());
+        $settings->assertFits($config['services'], array_keys($config['volumes']), $project->appService());
+        if ($settings->skipServices !== []) {
+            $this->step('Not starting ('.BoomConfig::FILE.'): '.implode(', ', $settings->skipServices));
+        }
+
         file_put_contents($boom->overridePath(), ComposeOverride::render(
             $project->name(),
             $boom->name,
@@ -179,6 +187,7 @@ class Creator
             array_keys($config['services']),
             array_keys($config['volumes']),
             $config['networks'],
+            $settings->skipServices,
         ));
 
         $env = $boom->env();
@@ -323,12 +332,15 @@ class Creator
     private function copyData(array $source, Boom $boom): void
     {
         $targets = $this->docker->config($boom->path())['volumes'];
+        $empty = BoomConfig::load($boom->path())->emptyVolumes;
         $copies = [];
 
         foreach ($targets as $key => $target) {
             $from = $source['volumes'][$key] ?? null;
 
-            if ($from === null || ! $this->docker->volumeExists($from)) {
+            if (in_array($key, $empty, true)) {
+                $this->step("Leaving volume \"{$key}\" empty (".BoomConfig::FILE.')');
+            } elseif ($from === null || ! $this->docker->volumeExists($from)) {
                 $this->warn("Source volume for \"{$key}\" (".($from ?? 'not defined').') does not exist. The boom starts with an empty volume.');
             } else {
                 $copies[$from] = $target;

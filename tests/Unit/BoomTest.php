@@ -84,6 +84,31 @@ it('omits the volumes and networks keys when there are none', function () {
         ->toEndWith("      dev.orbstack.domains: \"a.demo.local\"\n");
 });
 
+it('puts skipped services in a profile nothing activates, so compose leaves them and their volumes out', function () {
+    $dir = realpath(sys_get_temp_dir()).'/boom-compose-'.bin2hex(random_bytes(4));
+    mkdir($dir);
+    file_put_contents("{$dir}/compose.yaml", <<<'YAML'
+        services:
+          laravel.test:
+            image: nginx:alpine
+          scheduler:
+            image: nginx:alpine
+            volumes: ['sail-scheduler:/data']
+        volumes:
+          sail-scheduler:
+            driver: local
+        YAML);
+    file_put_contents("{$dir}/override.yaml", ComposeOverride::render('demo', 'a', 'a.demo.local', 'laravel.test', ['laravel.test', 'scheduler'], ['sail-scheduler'], [], ['scheduler']));
+
+    exec(sprintf('docker compose --project-directory %1$s -p demo-a -f %1$s/compose.yaml -f %1$s/override.yaml config --format json 2>&1', escapeshellarg($dir)), $output, $code);
+    exec('rm -rf '.escapeshellarg($dir));
+    $config = json_decode(implode("\n", $output), true);
+
+    expect($code)->toBe(0)
+        ->and(array_keys($config['services']))->toBe(['laravel.test'])
+        ->and($config['volumes'] ?? [])->toBe([]);
+})->group('docker');
+
 it('produces an override docker compose accepts, with every published port gone', function () {
     $dir = realpath(sys_get_temp_dir()).'/boom-compose-'.bin2hex(random_bytes(4));
     mkdir($dir);
