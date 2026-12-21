@@ -30,6 +30,9 @@ class FakeShell extends Shell
     /** @var list<string> commands run without an idle timeout */
     public array $unbounded = [];
 
+    /** @var list<list<string>> every cp command, in order */
+    public array $cp = [];
+
     /** @var list<array{from: string, to: string, states: array<string, string>}> volume copies with all container states at that moment */
     public array $copies = [];
 
@@ -77,6 +80,10 @@ class FakeShell extends Shell
         }
 
         if (! $this->isDocker($command)) {
+            if ($command[0] === 'cp') {
+                $this->cp[] = $command;
+            }
+
             return parent::run($command, $cwd, $env, $live, $idleTimeout);
         }
 

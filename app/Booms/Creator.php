@@ -232,6 +232,9 @@ class Creator
      */
     private const NOT_CLONED = ['storage/logs', 'public/hot', 'bootstrap/cache'];
 
+    /** Paths handed to one cp, well under the argument size limit. */
+    private const CP_BATCH = 500;
+
     /**
      * APFS-clone every gitignored file and directory of the main checkout into the boom.
      */
@@ -239,37 +242,62 @@ class Creator
     {
         $entries = $this->shell->run(['git', '-C', $from, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']);
 
+        // Grouped by parent directory: one cp per directory, not one per file.
+        $sources = [];
         foreach (array_filter(explode("\0", $entries)) as $entry) {
-            $this->cloneEntry($from, $to, rtrim($entry, '/'));
+            foreach (self::clonable($from, rtrim($entry, '/')) as $path) {
+                $sources[dirname($path)][] = "{$from}/{$path}";
+            }
+        }
+
+        foreach ($sources as $parent => $paths) {
+            $target = $parent === '.' ? $to : "{$to}/{$parent}";
+            if (! is_dir($target)) {
+                mkdir($target, 0755, true);
+            }
+
+            foreach (array_chunk($paths, self::CP_BATCH) as $batch) {
+                $this->shell->run(['cp', '-c', '-R', '-p', ...$batch, "{$target}/"]);
+            }
         }
     }
 
-    private function cloneEntry(string $from, string $to, string $entry): void
+    /**
+     * What to clone of $entry, relative to $from: the entry itself, or, when
+     * something inside it must stay behind, everything else inside it.
+     *
+     * A directory with a `.git` file is a checkout whose repository data lives
+     * somewhere else: a git worktree or a submodule. A copy of it would still
+     * point at the original's index and HEAD, so git commands run in the copy
+     * would act on the original. It is never cloned, at any depth. A directory
+     * with a `.git` directory is a self-contained repository (a dependency
+     * installed from source) and is cloned like anything else.
+     *
+     * @return list<string>
+     */
+    private static function clonable(string $from, string $entry): array
     {
         if (! self::shouldClone($entry)) {
-            return;
+            return [];
         }
 
         $source = "{$from}/{$entry}";
-        $target = "{$to}/{$entry}";
-        $isDir = is_dir($source) && ! is_link($source);
-
-        // git reports a directory holding only ignored files as one entry; open it
-        // up when something inside it must not be cloned.
-        if ($isDir && self::containsNotCloned($entry)) {
-            foreach (array_diff(scandir($source), ['.', '..']) as $child) {
-                $this->cloneEntry($from, $to, "{$entry}/{$child}");
-            }
-
-            return;
+        if (! is_dir($source) || is_link($source)) {
+            return [$entry];
+        }
+        if (is_file("{$source}/.git")) {
+            return [];
         }
 
-        if (! is_dir(dirname($target))) {
-            mkdir(dirname($target), 0755, true);
+        $paths = [];
+        $whole = true;
+        foreach (array_diff(scandir($source), ['.', '..']) as $child) {
+            $inside = self::clonable($from, "{$entry}/{$child}");
+            $whole = $whole && $inside === ["{$entry}/{$child}"];
+            array_push($paths, ...$inside);
         }
 
-        // A trailing slash makes cp merge the directory's contents into $target.
-        $this->shell->run(['cp', '-c', '-R', '-p', $isDir ? "{$source}/" : $source, $target]);
+        return $whole ? [$entry] : $paths;
     }
 
     /** Booms serve built assets only and start with empty logs. */
@@ -284,17 +312,6 @@ class Creator
         }
 
         return true;
-    }
-
-    private static function containsNotCloned(string $dir): bool
-    {
-        foreach (self::NOT_CLONED as $excluded) {
-            if (str_starts_with($excluded, "{$dir}/")) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**

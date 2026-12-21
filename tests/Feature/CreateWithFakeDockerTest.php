@@ -113,6 +113,54 @@ it('shows the output of the long sail steps live and never cuts a volume copy sh
         ->and(array_filter($this->shell->live, fn (string $command) => str_contains($command, ' config ')))->toBe([])
         ->and($this->shell->unbounded)->toHaveCount(1)
         ->and($this->shell->unbounded[0])->toStartWith('docker run --rm');
+it('never clones a nested git worktree or any other ignored directory whose .git points elsewhere', function () {
+    file_put_contents("{$this->repo}/.git/info/exclude", "/.agents\n");
+
+    // A registered worktree of this repository, two levels into an ignored directory.
+    git($this->repo, 'worktree', 'add', '-q', '-b', 'side', "{$this->repo}/.agents/worktrees/side");
+    put("{$this->repo}/.agents/worktrees/side/vendor/pkg/index.php", 'x');
+    // A checkout boom knows nothing about, deeper still: its .git file points outside it.
+    put("{$this->repo}/.agents/other/deep/copy/.git", "gitdir: {$this->repo}/.git/worktrees/side\n");
+    put("{$this->repo}/.agents/other/deep/copy/file.txt", 'x');
+    // Ordinary ignored files next to them.
+    put("{$this->repo}/.agents/settings.json", '{}');
+    put("{$this->repo}/.agents/other/deep/notes.txt", 'x');
+    put("{$this->repo}/.agents/worktrees/readme.txt", 'x');
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+    $boom = "{$this->booms}/web";
+
+    expect(file_exists("{$boom}/.agents/worktrees/side"))->toBeFalse()
+        ->and(file_exists("{$boom}/.agents/other/deep/copy"))->toBeFalse()
+        ->and(file_exists("{$boom}/.agents/settings.json"))->toBeTrue()
+        ->and(file_exists("{$boom}/.agents/other/deep/notes.txt"))->toBeTrue()
+        ->and(file_exists("{$boom}/.agents/worktrees/readme.txt"))->toBeTrue();
+});
+
+it('still clones a dependency that is its own git repository', function () {
+    put("{$this->repo}/vendor/acme/source-install/.git/HEAD", "ref: refs/heads/main\n");
+    put("{$this->repo}/vendor/acme/source-install/src/Thing.php", '<?php');
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+
+    expect(file_exists("{$this->booms}/web/vendor/acme/source-install/src/Thing.php"))->toBeTrue()
+        ->and(file_exists("{$this->booms}/web/vendor/acme/source-install/.git/HEAD"))->toBeTrue();
+});
+
+it('clones the ignored files of one directory with a single cp', function () {
+    put("{$this->repo}/storage/framework/views/.gitignore", "*\n!.gitignore\n");
+    git($this->repo, 'add', 'storage/framework/views/.gitignore');
+    git($this->repo, 'commit', '-qm', 'views');
+    foreach (range(1, 40) as $i) {
+        put("{$this->repo}/storage/framework/views/{$i}.php", "view {$i}");
+    }
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+    $views = "{$this->booms}/web/storage/framework/views";
+
+    expect(glob("{$views}/*.php"))->toHaveCount(40)
+        ->and(file_get_contents("{$views}/7.php"))->toBe('view 7')
+        ->and(array_filter($this->shell->cp, fn (array $command) => end($command) === "{$views}/"))->toHaveCount(1);
 });
 
 it('copies every volume while all running source containers are paused, then unpauses them', function () {
