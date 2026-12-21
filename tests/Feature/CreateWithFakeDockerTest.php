@@ -385,6 +385,117 @@ it('holds an exclusive per-source lock while it pauses and copies', function () 
     fclose($handle);
 });
 
+it('records the containers it is about to pause before pausing them, and clears the record once they run again', function () {
+    $lockFile = sys_get_temp_dir()."/boom-{$this->project}.lock";
+    $recordedBeforePause = null;
+    $this->shell->failWhen = function (array $command) use ($lockFile, &$recordedBeforePause) {
+        if ($command[0] === 'docker' && $command[1] === 'pause') {
+            $recordedBeforePause = file($lockFile, FILE_IGNORE_NEW_LINES);
+        }
+
+        return false;
+    };
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and($recordedBeforePause)->toEqualCanonicalizing(["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"])
+        ->and(file_get_contents($lockFile))->toBe('');
+});
+
+it('keeps the record when the source could not be unpaused', function () {
+    $lockFile = sys_get_temp_dir()."/boom-{$this->project}.lock";
+    $this->shell->failWhen = fn (array $command) => $command[0] === 'docker' && $command[1] === 'unpause';
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(1)
+        ->and(file($lockFile, FILE_IGNORE_NEW_LINES))->toEqualCanonicalizing(["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"]);
+});
+
+/** What a `boom create` killed with SIGKILL during the copy leaves behind. */
+function killedDuringCopy(FakeShell $shell, string $project, array $extraRecorded = []): string
+{
+    $paused = ["{$project}-laravel.test-1", "{$project}-pgsql-1"];
+    foreach ($paused as $id) {
+        $shell->containers[$id]['state'] = 'paused';
+    }
+
+    $lockFile = sys_get_temp_dir()."/boom-{$project}.lock";
+    file_put_contents($lockFile, implode("\n", [...$paused, ...$extraRecorded])."\n");
+
+    return $lockFile;
+}
+
+it('unpauses, on the next command, the containers a killed create left paused', function () {
+    $lockFile = killedDuringCopy($this->shell, $this->project, ['gone-since-then']);
+    // Paused by someone else: not in the record, so not boom's to unpause.
+    $this->shell->containers['bystander'] = ['labels' => [], 'state' => 'paused'];
+
+    $code = Artisan::call('list', ['--json' => true]);
+    $output = Artisan::output();
+
+    expect($code)->toBe(0)
+        ->and($this->shell->containers["{$this->project}-laravel.test-1"]['state'])->toBe('running')
+        ->and($this->shell->containers["{$this->project}-pgsql-1"]['state'])->toBe('running')
+        ->and($this->shell->containers['bystander']['state'])->toBe('paused')
+        ->and($this->shell->commandsContaining('unpause gone-since-then'))->toBe([])
+        ->and(file_get_contents($lockFile))->toBe('')
+        ->and($output)->toContain('Unpaused 2 container(s) that an interrupted `boom create` left paused');
+});
+
+it('recovers after the process holding the record is killed with SIGKILL', function () {
+    $lockFile = sys_get_temp_dir()."/boom-{$this->project}.lock";
+    foreach (["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"] as $id) {
+        $this->shell->containers[$id]['state'] = 'paused';
+    }
+
+    // A stand-in for `boom create` mid-copy: holds the lock, has written its record.
+    $script = sprintf(
+        'require %s; $lock = fopen(%s, "c+"); flock($lock, LOCK_EX); Boom\\Booms\\PauseRecord::write($lock, [%s, %s]); echo "ready\n"; sleep(60);',
+        var_export(dirname(__DIR__, 2).'/vendor/autoload.php', true),
+        var_export($lockFile, true),
+        var_export("{$this->project}-laravel.test-1", true),
+        var_export("{$this->project}-pgsql-1", true),
+    );
+    $process = proc_open([PHP_BINARY, '-r', $script], [1 => ['pipe', 'w']], $pipes);
+    expect(fgets($pipes[1]))->toBe("ready\n");
+
+    // While it lives, its containers are its own business.
+    expect(Artisan::call('list', ['--json' => true]))->toBe(0)
+        ->and($this->shell->commandsContaining('docker unpause'))->toBe([]);
+
+    posix_kill(proc_get_status($process)['pid'], SIGKILL);
+    proc_close($process);
+
+    expect(Artisan::call('list', ['--json' => true]))->toBe(0)
+        ->and($this->shell->containers["{$this->project}-laravel.test-1"]['state'])->toBe('running')
+        ->and($this->shell->containers["{$this->project}-pgsql-1"]['state'])->toBe('running')
+        ->and(file_get_contents($lockFile))->toBe('');
+});
+
+it('leaves the record of a copy that is still running alone', function () {
+    $lockFile = killedDuringCopy($this->shell, $this->project);
+    $running = fopen($lockFile, 'c');
+    flock($running, LOCK_EX);
+
+    expect(Artisan::call('list', ['--json' => true]))->toBe(0)
+        ->and($this->shell->commandsContaining('docker unpause'))->toBe([])
+        ->and($this->shell->containers["{$this->project}-pgsql-1"]['state'])->toBe('paused')
+        ->and(file_get_contents($lockFile))->not->toBe('');
+
+    fclose($running);
+});
+
+it('says exactly what to run, keeps the record and carries on when it cannot unpause', function () {
+    $lockFile = killedDuringCopy($this->shell, $this->project);
+    $this->shell->failWhen = fn (array $command) => $command[0] === 'docker' && $command[1] === 'unpause';
+
+    $code = Artisan::call('list', ['--json' => true]);
+    $output = Artisan::output();
+
+    expect($code)->toBe(0)
+        ->and($output)->toContain("docker unpause {$this->project}-laravel.test-1 {$this->project}-pgsql-1")
+        ->and(file($lockFile, FILE_IGNORE_NEW_LINES))->toBe(["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"])
+        ->and(json_decode(substr($output, strpos($output, "{\n")), true))->toHaveKey('booms');
+});
+
 it('neither pauses nor unpauses source containers that were already paused', function () {
     foreach (array_keys($this->shell->containers) as $id) {
         $this->shell->containers[$id]['state'] = 'paused';

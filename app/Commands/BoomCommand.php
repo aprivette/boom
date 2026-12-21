@@ -4,6 +4,7 @@ namespace Boom\Commands;
 
 use Boom\Booms\Boom;
 use Boom\Booms\Docker;
+use Boom\Booms\PauseRecord;
 use Boom\Booms\Project;
 use Boom\Support\BoomException;
 use Boom\Support\Shell;
@@ -32,6 +33,9 @@ abstract class BoomCommand extends Command
 
     public function handle(Shell $shell): int
     {
+        // A create that was killed outright may have left its source paused.
+        PauseRecord::recover($this->docker(), $this->progress());
+
         try {
             $result = $this->perform(Project::detect($shell, (string) getcwd()));
         } catch (Throwable $e) {

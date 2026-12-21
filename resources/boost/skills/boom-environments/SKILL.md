@@ -76,3 +76,5 @@ Every command takes `--json`.
 ## Failures
 
 Every command exits 1 on failure and, with `--json`, prints `{"error": "..."}`. A failed `create` rolls back what it can; when it leaves a partial boom behind, the error names the destroy command that removes it: `vendor/bin/boom destroy <name> --force`.
+
+`create` pauses the source project's containers while it copies their volumes. If it is killed outright during that copy (a command timeout, `kill -9`), they stay paused until the next boom command of any kind, which unpauses them and says so on stderr. After a `create` that was cut off, run `vendor/bin/boom list --json` before anything else.

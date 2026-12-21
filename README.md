@@ -82,12 +82,14 @@ Run every command from inside a Sail project: its main checkout or any of its bo
 6. Starts the boom, without the services `boom.json` lists in `skip_services`. If `composer.lock` differs from the main checkout it runs `composer install` in the container with `~/.composer/auth.json` passed as `COMPOSER_AUTH`; if `package-lock.json` differs it runs `npm ci`. It then warns when the boom's `vendor/composer/installed.json` does not list `aprivette/boom`.
 
 Because `APP_URL` in the boom's `.env` is the boom's HTTPS domain, tests that depend on the request host can pass in the main checkout and fail in a boom. A project with such tests should pin the value in `phpunit.xml` (`<env name="APP_URL" value="http://localhost"/>`), so the suite does not depend on `.env`.
+5. Raw-copies every named volume from the main checkout (or `--from-boom <name>`). The source's running containers are paused during the copy and unpaused on every exit path, including errors and Ctrl-C. If `create` is killed outright during the copy (`kill -9`, or an agent harness timing out), it cannot unpause anything itself: the next boom command you run, of any kind and in any project, unpauses those containers and says so. Until then, `docker unpause <container>` does the same by hand. Missing source volumes start empty with a warning.
+6. Starts the boom. If `composer.lock` differs from the main checkout it runs `composer install` in the container with `~/.composer/auth.json` passed as `COMPOSER_AUTH`; if `package-lock.json` differs it runs `npm ci`. It then warns when the boom's `vendor/composer/installed.json` does not list `aprivette/boom`.
 
 The database and other services are reachable from the host through OrbStack container domains, e.g. `pgsql.<project>-<name>.orb.local` (shown by `boom info`). No host ports are published, so booms never collide with each other or with the main checkout.
 
 `create` refuses before touching anything when the boom's Compose project `<project>-<name>` already has containers or volumes (for example a sibling checkout named `<project>-<name>`), when another boom already uses the domain, or when the compose file uses `external: true` volumes or hardcodes volume `name:`s, either of which would make the boom share the source's data. If the boom's branch defines different volumes, the check is repeated after the worktree exists, and the worktree, branch and override are removed again on refusal.
 
-There is no state file: booms are derived from `git worktree list` and the `dev.boom.*` Docker labels.
+Nothing about booms is stored: they are derived from `git worktree list` and the `dev.boom.*` Docker labels. The only file boom keeps is a lock in the system temp directory while a volume copy runs, which lists the containers paused for that copy and is emptied when they run again.
 
 ## `boom.json`: services a boom must not start, volumes it must not copy
 

@@ -29,11 +29,11 @@ A Pint-style Composer package (`aprivette/boom`) that ships two things: a Larave
 
 ## Invariants (do not break these)
 
-- No state file. Booms are derived from `git worktree list`, the `dev.boom.project` / `dev.boom.name` Docker labels, and the `git config branch.<branch>.boom <name>` marker.
+- No state about booms is stored. The one file boom writes outside a boom is the per-source lock of a running volume copy (`PauseRecord`), which lists the containers paused for it and is emptied when they run again; it only has content after a crash. Booms are derived from `git worktree list`, the `dev.boom.project` / `dev.boom.name` Docker labels, and the `git config branch.<branch>.boom <name>` marker.
 - Never touch the main checkout's working tree: no pull, checkout or writes. `create` only fetches, and branches from `origin/<default>` with `--no-track`.
 - `create` never clones an ignored directory that holds a `.git` file (a worktree or submodule), at any depth: the copy would act on the original's index and HEAD.
 - `create` refuses before creating anything when a boom could share or clobber someone else's resources: domain in use, Compose project with existing containers, existing target volume, hardcoded volume `name:`, `external: true` volume. A copy must never run with source == target.
-- Source containers paused for a volume copy are unpaused on every exit path (`finally`, signal handlers, shutdown function), under a per-source `flock`. Never unpause containers boom did not pause.
+- Source containers paused for a volume copy are unpaused on every exit path (`finally`, signal handlers, shutdown function), under a per-source `flock`. Their IDs are written to the lock file before pausing, so after a SIGKILL the next boom command (any command, any project) finds the unlocked, non-empty record and unpauses them. Never unpause containers boom did not pause: recovery touches only IDs in a record, and only those still paused.
 - `destroy` removes only Docker resources carrying both `dev.boom.*` labels, and deletes only the branch carrying this boom's marker when it has no unique commits. It resolves the default ref before removing anything.
 - A failed `create` rolls back every step it can and reports the original error first.
 - `--json` mode prints exactly one JSON document to stdout; progress goes to stderr.

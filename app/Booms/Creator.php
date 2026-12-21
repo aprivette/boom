@@ -353,7 +353,7 @@ class Creator
 
         // One copy per source at a time: a concurrent create from the same source
         // must not see our pause as its own, or lift it while we copy.
-        $lock = fopen(sys_get_temp_dir()."/boom-{$source['name']}.lock", 'c');
+        $lock = fopen(PauseRecord::path($source['name']), 'c+');
         if (! flock($lock, LOCK_EX | LOCK_NB)) {
             $this->step("Waiting for another boom copying from {$source['name']}");
             flock($lock, LOCK_EX);
@@ -364,9 +364,10 @@ class Creator
             // as they are: neither paused nor unpaused by us.
             $paused = $this->docker->runningContainers($source['name']);
             $unpaused = false;
-            $unpause = function () use ($paused, &$unpaused): void {
+            $unpause = function () use ($paused, &$unpaused, $lock): void {
                 if (! $unpaused) {
                     $this->docker->unpause($paused);
+                    PauseRecord::clear($lock);
                     $unpaused = true;
                 }
             };
@@ -377,6 +378,9 @@ class Creator
             try {
                 if ($paused !== []) {
                     $this->step('Pausing '.count($paused)." running container(s) of {$source['name']}");
+                    // Written first: if this process is killed outright, the next
+                    // boom command finds the record and unpauses them.
+                    PauseRecord::write($lock, $paused);
                     $this->docker->pause($paused);
                 }
 
