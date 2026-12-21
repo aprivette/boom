@@ -13,7 +13,7 @@ A Pint-style Composer package (`aprivette/boom`) that ships two things: a Larave
 
 - `composer.json`: `"bin": ["builds/boom"]`; `require` holds only `illuminate/support` (Laravel 11 to 13), everything the CLI needs is in `require-dev`; `config.platform.php` is pinned to 8.3.0 so the lock installs on the release runner.
 - `builds/boom` is written only by `.github/workflows/release.yml`, which commits it to `main` with `git add -f`; after the first release it is tracked. Local builds go to `builds/boom-dev`, which stays gitignored, so they never dirty or replace the released PHAR. Never commit a local build; CI fails pull requests that change `builds/boom`.
-- Projects install from a `vcs` repository entry; see the README.
+- Projects install from Packagist; see the README.
 
 ## Layout
 
