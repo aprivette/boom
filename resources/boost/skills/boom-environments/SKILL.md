@@ -1,6 +1,6 @@
 ---
 name: boom-environments
-description: 'Activate when creating, entering, inspecting or removing a boom (an isolated Laravel Sail instance of the project in its own git worktree), when the working directory is inside a `<project>.booms/<name>` directory or `.env` sets BOOM_NAME, or when the user mentions boom, booms, `boom create`, `boom destroy`, parallel environments or isolated Sail instances.'
+description: 'Activate when creating, entering, inspecting or removing a boom (an isolated Laravel Sail instance of the project in its own git worktree), when the working directory is inside a `<project>.booms/<name>` directory, or when the user mentions boom, booms, `boom create`, `boom destroy`, parallel environments or isolated Sail instances.'
 license: MIT
 ---
 
@@ -10,7 +10,7 @@ A boom is an isolated Laravel Sail instance of the project: a git worktree at `.
 
 ## Am I in a boom?
 
-You are in a boom when the working directory is inside `<project>.booms/<name>` or the project's `.env` sets `BOOM_NAME`. Run `vendor/bin/boom list --json` from the main checkout or any boom to see every boom with its path, URL, branch and status.
+You are in a boom when the working directory is inside `<project>.booms/<name>`: a directory next to the main checkout, named after it with `.booms` appended. Nothing has to be read to tell. Run `vendor/bin/boom list --json` from the main checkout or any boom to see every boom with its `path`, URL, branch and status; the boom whose `path` contains the working directory is the one you are in.
 
 ## Creating a boom
 

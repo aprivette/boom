@@ -31,7 +31,7 @@ What the package adds to the project:
 
 - `vendor/bin/boom`, the CLI.
 - `Boom\Laravel\BoomServiceProvider`, registered by package discovery, with `config/boom.php` (`'name' => env('BOOM_NAME')`). `boom create` writes `BOOM_NAME=<name>` into each boom's `.env`. When `boom.name` is set and the app environment is `local`, the provider sets `trustedproxy.proxies` to `*`, which Laravel's `TrustProxies` middleware reads on every request. In every other case, including the main checkout and production, it does nothing. A proxy list the app sets itself with `$middleware->trustProxies(at: ...)` takes precedence.
-- Laravel Boost guidelines and a `boom-environments` skill. Run `php artisan boost:update` (or `boost:install`) to pick them up.
+- Laravel Boost guidelines and a `boom-environments` skill. Run `php artisan boost:update` (or `boost:install`) to pick them up. Without Boost, `vendor/bin/boom skill` writes the skill into `.claude/skills`; see [Using booms from an agent](#using-booms-from-an-agent).
 
 `boom create` warns, and carries on, when the project does not have `aprivette/boom` installed.
 
@@ -71,6 +71,7 @@ Run every command from inside a Sail project: its main checkout or any of its bo
 | `boom up <name>` | Start the boom's containers. |
 | `boom down <name>` | Stop and remove the boom's containers. Volumes are kept. |
 | `boom destroy <name> [--force]` | Remove containers, volumes and worktree. Refuses on uncommitted changes unless `--force`. |
+| `boom skill` | Write the `boom-environments` agent skill into `.claude/skills` of the current checkout, for projects without Laravel Boost. |
 
 ## What `boom create` does
 
@@ -119,11 +120,23 @@ Removes the boom's containers, volumes, networks, worktree and compose override.
 
 With Laravel Boost, the package's guideline tells agents what a boom is, to stay inside one when they are in it, and how to create one with `--json`; the `boom-environments` skill holds the full workflow. Whether agents must use booms is up to you: say so in your own instructions or the project's `CLAUDE.md`.
 
+Without Laravel Boost, publish the skill into the project yourself:
+
+```sh
+vendor/bin/boom skill
+```
+
+It writes `.claude/skills/boom-environments/SKILL.md` from the installed package into the checkout it is run from (the main checkout or a boom), and touches nothing else in `.claude/skills`. The file is marked as generated: do not edit it, commit it, and run the command again after `composer update aprivette/boom` to replace it with the current version. The Boost guideline is not published this way; if you want its three lines in every agent session, copy them into the project's `CLAUDE.md` from `vendor/aprivette/boom/resources/boost/guidelines/core.blade.php`.
+
+Agents never need to read `.env` to use booms: being inside `<project>.booms/<name>` is what makes a directory a boom, and `vendor/bin/boom list --json` lists every boom with its path.
+
 `boom create --json` prints the boom's `path`, `url`, `db_host`, `branch` and any `warnings`. On failure every command exits 1 and, with `--json`, prints `{"error": "..."}`. A failed `create` may leave a partial boom behind; the error says so and names the `boom destroy <name> --force` to remove it.
 
 ## Releases
 
 The released PHAR, `builds/boom`, is written only by the **Release** workflow (`.github/workflows/release.yml`). Run it with a version such as `1.0.0`: it builds `builds/boom` on PHP 8.3, commits it to `main` as `Release v1.0.0` (with `git add -f`; from then on `builds/boom` is tracked), tags `v1.0.0`, pushes and creates the GitHub release. Local builds (`make build`, `make install`) go to `builds/boom-dev`, which stays gitignored, so they never touch the released PHAR. Projects get a new release with `composer update aprivette/boom`.
+
+Requiring a branch (`composer require --dev aprivette/boom:dev-main`) does not give you a newer CLI. The branch's PHP and docs are installed (the service provider, the Boost guideline and the skill), but `vendor/bin/boom` is `builds/boom`, which on every branch is still the build of the last release. `vendor/bin/boom --version` shows which one. `boom create` warns when the package is installed from a development branch. To run unreleased CLI changes, build them (`make build`) and run `builds/boom-dev`, or cut a release.
 
 If the commit and tag were pushed but the GitHub release is missing, rerunning the workflow refuses the existing tag; create the release with `gh release create v1.0.0 --title v1.0.0 --generate-notes --verify-tag` (with the real version).
 
