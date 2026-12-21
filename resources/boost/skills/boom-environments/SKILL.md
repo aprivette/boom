@@ -25,6 +25,16 @@ vendor/bin/boom create login-fix --ticket ABC-123 --json   # name login-fix, bra
 - `--from <ref>` branches from that ref instead of the freshly fetched default branch.
 - `--from-boom <name>` copies data from another boom instead of the main checkout.
 - Names are lowercase letters, digits and dashes.
+- A project can commit a `boom.json` listing `skip_services` (for example a scheduler or queue worker) and `empty_volumes` (for example the queue's data). A boom does not start those services and starts those volumes empty, so do not expect scheduled tasks or queued jobs to run in it unless you start the service yourself: `./vendor/bin/sail --profile boom-skipped up -d <service>`.
+
+### It takes minutes
+
+`create` usually runs for several minutes: it creates containers (pulling or building images when needed), copies every data volume, starts the containers, installs dependencies when a lock file differs, and waits up to 60 seconds for the URL to answer. It runs in the foreground and exits when the boom is ready; it leaves no process behind.
+
+- Give it a timeout of at least 10 minutes, or run it in the background and wait for it to exit.
+- Progress is written to stderr as it happens: one `-> step` line per step, plus the live output of Docker, Composer and npm. Piping the command through `tail` or `head` hides all of it until the command exits, which looks like a hang.
+- A step that prints nothing for 10 minutes is stopped and reported as an error. The volume copy is the exception: it is silent for as long as the data takes to copy.
+- If the command was cut off before it printed its JSON, do not run `create` again: it refuses because the name is taken. Run `vendor/bin/boom info <name> --json` to see whether the boom exists and its `status`. A boom that was interrupted mid-create is incomplete: remove it with `vendor/bin/boom destroy <name> --force` and create it again.
 
 The result:
 
@@ -66,3 +76,5 @@ Every command takes `--json`.
 ## Failures
 
 Every command exits 1 on failure and, with `--json`, prints `{"error": "..."}`. A failed `create` rolls back what it can; when it leaves a partial boom behind, the error names the destroy command that removes it: `vendor/bin/boom destroy <name> --force`.
+
+`create` pauses the source project's containers while it copies their volumes. If it is killed outright during that copy (a command timeout, `kill -9`), they stay paused until the next boom command of any kind, which unpauses them and says so on stderr. After a `create` that was cut off, run `vendor/bin/boom list --json` before anything else.

@@ -104,6 +104,118 @@ it('wires the worktree, .env, override and cloned files', function () {
     expect(git($this->repo, 'config', '--get', 'branch.abc-7-web.boom'))->toBe('web');
 });
 
+it('shows the output of the long sail steps live and never cuts a volume copy short', function () {
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+
+    $sail = "{$this->root}/{$this->project}.booms/web/vendor/bin/sail";
+
+    expect($this->shell->live)->toContain("{$sail} create", "{$sail} up -d")
+        ->and(array_filter($this->shell->live, fn (string $command) => str_contains($command, ' config ')))->toBe([])
+        ->and($this->shell->unbounded)->toHaveCount(1)
+        ->and($this->shell->unbounded[0])->toStartWith('docker run --rm');
+});
+
+it('never clones a nested git worktree or any other ignored directory whose .git points elsewhere', function () {
+    file_put_contents("{$this->repo}/.git/info/exclude", "/.agents\n");
+
+    // A registered worktree of this repository, two levels into an ignored directory.
+    git($this->repo, 'worktree', 'add', '-q', '-b', 'side', "{$this->repo}/.agents/worktrees/side");
+    put("{$this->repo}/.agents/worktrees/side/vendor/pkg/index.php", 'x');
+    // A checkout boom knows nothing about, deeper still: its .git file points outside it.
+    put("{$this->repo}/.agents/other/deep/copy/.git", "gitdir: {$this->repo}/.git/worktrees/side\n");
+    put("{$this->repo}/.agents/other/deep/copy/file.txt", 'x');
+    // Ordinary ignored files next to them.
+    put("{$this->repo}/.agents/settings.json", '{}');
+    put("{$this->repo}/.agents/other/deep/notes.txt", 'x');
+    put("{$this->repo}/.agents/worktrees/readme.txt", 'x');
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+    $boom = "{$this->booms}/web";
+
+    expect(file_exists("{$boom}/.agents/worktrees/side"))->toBeFalse()
+        ->and(file_exists("{$boom}/.agents/other/deep/copy"))->toBeFalse()
+        ->and(file_exists("{$boom}/.agents/settings.json"))->toBeTrue()
+        ->and(file_exists("{$boom}/.agents/other/deep/notes.txt"))->toBeTrue()
+        ->and(file_exists("{$boom}/.agents/worktrees/readme.txt"))->toBeTrue();
+});
+
+it('still clones a dependency that is its own git repository', function () {
+    put("{$this->repo}/vendor/acme/source-install/.git/HEAD", "ref: refs/heads/main\n");
+    put("{$this->repo}/vendor/acme/source-install/src/Thing.php", '<?php');
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+
+    expect(file_exists("{$this->booms}/web/vendor/acme/source-install/src/Thing.php"))->toBeTrue()
+        ->and(file_exists("{$this->booms}/web/vendor/acme/source-install/.git/HEAD"))->toBeTrue();
+});
+
+it('clones the ignored files of one directory with a single cp', function () {
+    put("{$this->repo}/storage/framework/views/.gitignore", "*\n!.gitignore\n");
+    git($this->repo, 'add', 'storage/framework/views/.gitignore');
+    git($this->repo, 'commit', '-qm', 'views');
+    foreach (range(1, 40) as $i) {
+        put("{$this->repo}/storage/framework/views/{$i}.php", "view {$i}");
+    }
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0);
+    $views = "{$this->booms}/web/storage/framework/views";
+
+    expect(glob("{$views}/*.php"))->toHaveCount(40)
+        ->and(file_get_contents("{$views}/7.php"))->toBe('view 7')
+        ->and(array_filter($this->shell->cp, fn (array $command) => end($command) === "{$views}/"))->toHaveCount(1);
+});
+
+it('does not start the services boom.json skips, and leaves the volumes it names empty', function () {
+    $this->shell->services = ['laravel.test', 'pgsql', 'valkey', 'scheduler', 'worker'];
+    $this->shell->volumeKeys = ['sail-pgsql', 'sail-valkey', 'sail-worker'];
+    $this->shell->volumeOwners = ['sail-worker' => 'worker'];
+    $this->shell->seed($this->project);
+    commitFile($this->repo, 'boom.json', json_encode(['skip_services' => ['scheduler', 'worker'], 'empty_volumes' => ['sail-valkey']]));
+
+    [$code, , $output] = createBoom(['name' => 'web']);
+    $boom = "{$this->project}-web";
+
+    expect($code)->toBe(0)
+        ->and(file_get_contents("{$this->booms}/web.compose.yaml"))
+        ->toContain("  \"scheduler\":\n    profiles: [\"boom-skipped\"]\n")
+        ->toContain("  \"worker\":\n    profiles: [\"boom-skipped\"]\n")
+        ->not->toContain("  \"valkey\":\n    profiles:");
+
+    // Started: everything but the skipped services.
+    expect(array_keys(array_filter($this->shell->containers, fn (array $c) => $c['labels']['com.docker.compose.project'] === $boom)))
+        ->toEqualCanonicalizing(["{$boom}-laravel.test-1", "{$boom}-pgsql-1", "{$boom}-valkey-1"]);
+
+    // Copied: only the database. The queue volume exists but starts empty, and the
+    // volume only a skipped service mounts is never created or copied.
+    expect(array_column($this->shell->copies, 'to'))->toBe(["{$boom}_sail-pgsql"])
+        ->and($this->shell->volumes)->toHaveKey("{$boom}_sail-valkey")
+        ->and($this->shell->volumes)->not->toHaveKey("{$boom}_sail-worker")
+        ->and($output)->toContain('scheduler, worker')
+        ->and($output)->toContain('sail-valkey');
+});
+
+it('refuses a boom.json it cannot follow and rolls back', function (string $json, string $error) {
+    $this->shell->dependsOn = ['laravel.test' => ['pgsql']];
+    commitFile($this->repo, 'boom.json', $json);
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(1)
+        ->and($result['error'])->toContain($error)
+        ->and($this->shell->commandsContaining('sail create'))->toBe([])
+        ->and(is_dir("{$this->booms}/web"))->toBeFalse()
+        ->and(file_exists("{$this->booms}/web.compose.yaml"))->toBeFalse()
+        ->and(git($this->repo, 'branch', '--list', 'boom/web'))->toBe('');
+})->with([
+    'unknown service' => ['{"skip_services": ["schedular"]}', 'skip_services names "schedular", which is not a service of this project (laravel.test, pgsql)'],
+    'the app service' => ['{"skip_services": ["laravel.test"]}', 'skip_services names the app service "laravel.test"'],
+    'a dependency of a started service' => ['{"skip_services": ["pgsql"]}', 'Service "laravel.test" depends on "pgsql", which boom.json says not to start'],
+    'unknown volume' => ['{"empty_volumes": ["sail-redis"]}', 'empty_volumes names "sail-redis", which is not a volume of this project (sail-pgsql)'],
+    'unknown key' => ['{"skip": ["pgsql"]}', 'boom.json has an unknown key "skip"'],
+    'not a list of names' => ['{"skip_services": "scheduler"}', 'skip_services in boom.json must be a list of names'],
+    'invalid json' => ['{oops', 'boom.json is not valid JSON'],
+]);
+
 it('copies every volume while all running source containers are paused, then unpauses them', function () {
     expect(createBoom(['name' => 'web'])[0])->toBe(0);
 
@@ -274,6 +386,117 @@ it('holds an exclusive per-source lock while it pauses and copies', function () 
     $handle = fopen($lockFile, 'c');
     expect(flock($handle, LOCK_EX | LOCK_NB))->toBeTrue();
     fclose($handle);
+});
+
+it('records the containers it is about to pause before pausing them, and clears the record once they run again', function () {
+    $lockFile = sys_get_temp_dir()."/boom-{$this->project}.lock";
+    $recordedBeforePause = null;
+    $this->shell->failWhen = function (array $command) use ($lockFile, &$recordedBeforePause) {
+        if ($command[0] === 'docker' && $command[1] === 'pause') {
+            $recordedBeforePause = file($lockFile, FILE_IGNORE_NEW_LINES);
+        }
+
+        return false;
+    };
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and($recordedBeforePause)->toEqualCanonicalizing(["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"])
+        ->and(file_get_contents($lockFile))->toBe('');
+});
+
+it('keeps the record when the source could not be unpaused', function () {
+    $lockFile = sys_get_temp_dir()."/boom-{$this->project}.lock";
+    $this->shell->failWhen = fn (array $command) => $command[0] === 'docker' && $command[1] === 'unpause';
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(1)
+        ->and(file($lockFile, FILE_IGNORE_NEW_LINES))->toEqualCanonicalizing(["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"]);
+});
+
+/** What a `boom create` killed with SIGKILL during the copy leaves behind. */
+function killedDuringCopy(FakeShell $shell, string $project, array $extraRecorded = []): string
+{
+    $paused = ["{$project}-laravel.test-1", "{$project}-pgsql-1"];
+    foreach ($paused as $id) {
+        $shell->containers[$id]['state'] = 'paused';
+    }
+
+    $lockFile = sys_get_temp_dir()."/boom-{$project}.lock";
+    file_put_contents($lockFile, implode("\n", [...$paused, ...$extraRecorded])."\n");
+
+    return $lockFile;
+}
+
+it('unpauses, on the next command, the containers a killed create left paused', function () {
+    $lockFile = killedDuringCopy($this->shell, $this->project, ['gone-since-then']);
+    // Paused by someone else: not in the record, so not boom's to unpause.
+    $this->shell->containers['bystander'] = ['labels' => [], 'state' => 'paused'];
+
+    $code = Artisan::call('list', ['--json' => true]);
+    $output = Artisan::output();
+
+    expect($code)->toBe(0)
+        ->and($this->shell->containers["{$this->project}-laravel.test-1"]['state'])->toBe('running')
+        ->and($this->shell->containers["{$this->project}-pgsql-1"]['state'])->toBe('running')
+        ->and($this->shell->containers['bystander']['state'])->toBe('paused')
+        ->and($this->shell->commandsContaining('unpause gone-since-then'))->toBe([])
+        ->and(file_get_contents($lockFile))->toBe('')
+        ->and($output)->toContain('Unpaused 2 container(s) that an interrupted `boom create` left paused');
+});
+
+it('recovers after the process holding the record is killed with SIGKILL', function () {
+    $lockFile = sys_get_temp_dir()."/boom-{$this->project}.lock";
+    foreach (["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"] as $id) {
+        $this->shell->containers[$id]['state'] = 'paused';
+    }
+
+    // A stand-in for `boom create` mid-copy: holds the lock, has written its record.
+    $script = sprintf(
+        'require %s; $lock = fopen(%s, "c+"); flock($lock, LOCK_EX); Boom\\Booms\\PauseRecord::write($lock, [%s, %s]); echo "ready\n"; sleep(60);',
+        var_export(dirname(__DIR__, 2).'/vendor/autoload.php', true),
+        var_export($lockFile, true),
+        var_export("{$this->project}-laravel.test-1", true),
+        var_export("{$this->project}-pgsql-1", true),
+    );
+    $process = proc_open([PHP_BINARY, '-r', $script], [1 => ['pipe', 'w']], $pipes);
+    expect(fgets($pipes[1]))->toBe("ready\n");
+
+    // While it lives, its containers are its own business.
+    expect(Artisan::call('list', ['--json' => true]))->toBe(0)
+        ->and($this->shell->commandsContaining('docker unpause'))->toBe([]);
+
+    posix_kill(proc_get_status($process)['pid'], SIGKILL);
+    proc_close($process);
+
+    expect(Artisan::call('list', ['--json' => true]))->toBe(0)
+        ->and($this->shell->containers["{$this->project}-laravel.test-1"]['state'])->toBe('running')
+        ->and($this->shell->containers["{$this->project}-pgsql-1"]['state'])->toBe('running')
+        ->and(file_get_contents($lockFile))->toBe('');
+});
+
+it('leaves the record of a copy that is still running alone', function () {
+    $lockFile = killedDuringCopy($this->shell, $this->project);
+    $running = fopen($lockFile, 'c');
+    flock($running, LOCK_EX);
+
+    expect(Artisan::call('list', ['--json' => true]))->toBe(0)
+        ->and($this->shell->commandsContaining('docker unpause'))->toBe([])
+        ->and($this->shell->containers["{$this->project}-pgsql-1"]['state'])->toBe('paused')
+        ->and(file_get_contents($lockFile))->not->toBe('');
+
+    fclose($running);
+});
+
+it('says exactly what to run, keeps the record and carries on when it cannot unpause', function () {
+    $lockFile = killedDuringCopy($this->shell, $this->project);
+    $this->shell->failWhen = fn (array $command) => $command[0] === 'docker' && $command[1] === 'unpause';
+
+    $code = Artisan::call('list', ['--json' => true]);
+    $output = Artisan::output();
+
+    expect($code)->toBe(0)
+        ->and($output)->toContain("docker unpause {$this->project}-laravel.test-1 {$this->project}-pgsql-1")
+        ->and(file($lockFile, FILE_IGNORE_NEW_LINES))->toBe(["{$this->project}-laravel.test-1", "{$this->project}-pgsql-1"])
+        ->and(json_decode(substr($output, strpos($output, "{\n")), true))->toHaveKey('booms');
 });
 
 it('neither pauses nor unpauses source containers that were already paused', function () {

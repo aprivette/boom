@@ -171,6 +171,14 @@ class Creator
         $this->step('Writing compose override and .env');
         $baseFiles = $project->baseComposeFiles();
         $config = $this->docker->config($boom->path(), $baseFiles);
+
+        // From the boom's own checkout, like its compose file: the branch decides.
+        $settings = BoomConfig::load($boom->path());
+        $settings->assertFits($config['services'], array_keys($config['volumes']), $project->appService());
+        if ($settings->skipServices !== []) {
+            $this->step('Not starting ('.BoomConfig::FILE.'): '.implode(', ', $settings->skipServices));
+        }
+
         file_put_contents($boom->overridePath(), ComposeOverride::render(
             $project->name(),
             $boom->name,
@@ -179,6 +187,7 @@ class Creator
             array_keys($config['services']),
             array_keys($config['volumes']),
             $config['networks'],
+            $settings->skipServices,
         ));
 
         $env = $boom->env();
@@ -232,6 +241,9 @@ class Creator
      */
     private const NOT_CLONED = ['storage/logs', 'public/hot', 'bootstrap/cache'];
 
+    /** Paths handed to one cp, well under the argument size limit. */
+    private const CP_BATCH = 500;
+
     /**
      * APFS-clone every gitignored file and directory of the main checkout into the boom.
      */
@@ -239,37 +251,62 @@ class Creator
     {
         $entries = $this->shell->run(['git', '-C', $from, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']);
 
+        // Grouped by parent directory: one cp per directory, not one per file.
+        $sources = [];
         foreach (array_filter(explode("\0", $entries)) as $entry) {
-            $this->cloneEntry($from, $to, rtrim($entry, '/'));
+            foreach (self::clonable($from, rtrim($entry, '/')) as $path) {
+                $sources[dirname($path)][] = "{$from}/{$path}";
+            }
+        }
+
+        foreach ($sources as $parent => $paths) {
+            $target = $parent === '.' ? $to : "{$to}/{$parent}";
+            if (! is_dir($target)) {
+                mkdir($target, 0755, true);
+            }
+
+            foreach (array_chunk($paths, self::CP_BATCH) as $batch) {
+                $this->shell->run(['cp', '-c', '-R', '-p', ...$batch, "{$target}/"]);
+            }
         }
     }
 
-    private function cloneEntry(string $from, string $to, string $entry): void
+    /**
+     * What to clone of $entry, relative to $from: the entry itself, or, when
+     * something inside it must stay behind, everything else inside it.
+     *
+     * A directory with a `.git` file is a checkout whose repository data lives
+     * somewhere else: a git worktree or a submodule. A copy of it would still
+     * point at the original's index and HEAD, so git commands run in the copy
+     * would act on the original. It is never cloned, at any depth. A directory
+     * with a `.git` directory is a self-contained repository (a dependency
+     * installed from source) and is cloned like anything else.
+     *
+     * @return list<string>
+     */
+    private static function clonable(string $from, string $entry): array
     {
         if (! self::shouldClone($entry)) {
-            return;
+            return [];
         }
 
         $source = "{$from}/{$entry}";
-        $target = "{$to}/{$entry}";
-        $isDir = is_dir($source) && ! is_link($source);
-
-        // git reports a directory holding only ignored files as one entry; open it
-        // up when something inside it must not be cloned.
-        if ($isDir && self::containsNotCloned($entry)) {
-            foreach (array_diff(scandir($source), ['.', '..']) as $child) {
-                $this->cloneEntry($from, $to, "{$entry}/{$child}");
-            }
-
-            return;
+        if (! is_dir($source) || is_link($source)) {
+            return [$entry];
+        }
+        if (is_file("{$source}/.git")) {
+            return [];
         }
 
-        if (! is_dir(dirname($target))) {
-            mkdir(dirname($target), 0755, true);
+        $paths = [];
+        $whole = true;
+        foreach (array_diff(scandir($source), ['.', '..']) as $child) {
+            $inside = self::clonable($from, "{$entry}/{$child}");
+            $whole = $whole && $inside === ["{$entry}/{$child}"];
+            array_push($paths, ...$inside);
         }
 
-        // A trailing slash makes cp merge the directory's contents into $target.
-        $this->shell->run(['cp', '-c', '-R', '-p', $isDir ? "{$source}/" : $source, $target]);
+        return $whole ? [$entry] : $paths;
     }
 
     /** Booms serve built assets only and start with empty logs. */
@@ -286,17 +323,6 @@ class Creator
         return true;
     }
 
-    private static function containsNotCloned(string $dir): bool
-    {
-        foreach (self::NOT_CLONED as $excluded) {
-            if (str_starts_with($excluded, "{$dir}/")) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     /**
      * Raw-copy every named volume from the source into the boom, with the source's
      * running containers paused. They are unpaused on every exit path.
@@ -306,12 +332,15 @@ class Creator
     private function copyData(array $source, Boom $boom): void
     {
         $targets = $this->docker->config($boom->path())['volumes'];
+        $empty = BoomConfig::load($boom->path())->emptyVolumes;
         $copies = [];
 
         foreach ($targets as $key => $target) {
             $from = $source['volumes'][$key] ?? null;
 
-            if ($from === null || ! $this->docker->volumeExists($from)) {
+            if (in_array($key, $empty, true)) {
+                $this->step("Leaving volume \"{$key}\" empty (".BoomConfig::FILE.')');
+            } elseif ($from === null || ! $this->docker->volumeExists($from)) {
                 $this->warn("Source volume for \"{$key}\" (".($from ?? 'not defined').') does not exist. The boom starts with an empty volume.');
             } else {
                 $copies[$from] = $target;
@@ -324,7 +353,7 @@ class Creator
 
         // One copy per source at a time: a concurrent create from the same source
         // must not see our pause as its own, or lift it while we copy.
-        $lock = fopen(sys_get_temp_dir()."/boom-{$source['name']}.lock", 'c');
+        $lock = fopen(PauseRecord::path($source['name']), 'c+');
         if (! flock($lock, LOCK_EX | LOCK_NB)) {
             $this->step("Waiting for another boom copying from {$source['name']}");
             flock($lock, LOCK_EX);
@@ -335,9 +364,10 @@ class Creator
             // as they are: neither paused nor unpaused by us.
             $paused = $this->docker->runningContainers($source['name']);
             $unpaused = false;
-            $unpause = function () use ($paused, &$unpaused): void {
+            $unpause = function () use ($paused, &$unpaused, $lock): void {
                 if (! $unpaused) {
                     $this->docker->unpause($paused);
+                    PauseRecord::clear($lock);
                     $unpaused = true;
                 }
             };
@@ -348,6 +378,9 @@ class Creator
             try {
                 if ($paused !== []) {
                     $this->step('Pausing '.count($paused)." running container(s) of {$source['name']}");
+                    // Written first: if this process is killed outright, the next
+                    // boom command finds the record and unpauses them.
+                    PauseRecord::write($lock, $paused);
                     $this->docker->pause($paused);
                 }
 

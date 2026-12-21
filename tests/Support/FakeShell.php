@@ -24,6 +24,15 @@ class FakeShell extends Shell
     /** @var list<list<string>> every docker and sail command, in order */
     public array $log = [];
 
+    /** @var list<string> commands run with their output shown live */
+    public array $live = [];
+
+    /** @var list<string> commands run without an idle timeout */
+    public array $unbounded = [];
+
+    /** @var list<list<string>> every cp command, in order */
+    public array $cp = [];
+
     /** @var list<array{from: string, to: string, states: array<string, string>}> volume copies with all container states at that moment */
     public array $copies = [];
 
@@ -39,6 +48,12 @@ class FakeShell extends Shell
     /** @var list<string> */
     public array $networkKeys = ['sail'];
 
+    /** @var array<string, string> compose volume key => the only service that mounts it */
+    public array $volumeOwners = [];
+
+    /** @var array<string, list<string>> service => services it depends on */
+    public array $dependsOn = [];
+
     /** @var array<string, string> compose key => hardcoded `name:` */
     public array $hardcodedVolumes = [];
 
@@ -53,8 +68,15 @@ class FakeShell extends Shell
      */
     public ?Closure $failWhen = null;
 
-    public function run(array $command, ?string $cwd = null, array $env = []): string
+    public function run(array $command, ?string $cwd = null, array $env = [], bool $live = false, ?int $idleTimeout = self::IDLE_TIMEOUT): string
     {
+        if ($live) {
+            $this->live[] = implode(' ', $command);
+        }
+        if ($idleTimeout === null) {
+            $this->unbounded[] = implode(' ', $command);
+        }
+
         $failure = $this->failWhen === null ? false : ($this->failWhen)($command);
         if ($failure instanceof \Throwable) {
             throw $failure;
@@ -64,7 +86,11 @@ class FakeShell extends Shell
         }
 
         if (! $this->isDocker($command)) {
-            return parent::run($command, $cwd, $env);
+            if ($command[0] === 'cp') {
+                $this->cp[] = $command;
+            }
+
+            return parent::run($command, $cwd, $env, $live, $idleTimeout);
         }
 
         $this->log[] = $command;
@@ -130,22 +156,42 @@ class FakeShell extends Shell
     private function sail(array $args, string $cwd): string
     {
         $projectName = null;
+        $explicitFiles = false;
         while (in_array($args[0] ?? null, ['-p', '-f'], true)) {
             if ($args[0] === '-p') {
                 $projectName = $args[1];
+            } else {
+                $explicitFiles = true;
             }
             $args = array_slice($args, 2);
         }
 
+        // Like compose: a service whose profile is not active does not exist,
+        // and neither does a volume that only such a service mounts.
+        $skipped = $explicitFiles ? [] : $this->skippedServices($cwd);
+        $services = array_values(array_diff($this->services, $skipped));
+
         $name = $projectName ?? $this->env($cwd, 'COMPOSE_PROJECT_NAME') ?? strtolower(basename($cwd));
         $isBoom = str_contains($cwd, '.booms/');
-        $volumeKeys = [...$this->volumeKeys, ...($isBoom ? $this->boomOnlyVolumeKeys : [])];
+        $volumeKeys = array_values(array_filter(
+            [...$this->volumeKeys, ...($isBoom ? $this->boomOnlyVolumeKeys : [])],
+            fn (string $key) => ! in_array($this->volumeOwners[$key] ?? null, $skipped, true),
+        ));
+
+        foreach ($services as $service) {
+            foreach (array_intersect($this->dependsOn[$service] ?? [], $skipped) as $missing) {
+                throw new BoomException("service \"{$service}\" depends on undefined service \"{$missing}\": invalid compose project");
+            }
+        }
 
         switch ($args[0]) {
             case 'config':
                 return json_encode([
                     'name' => $name,
-                    'services' => array_fill_keys($this->services, ['image' => 'x']),
+                    'services' => array_combine($services, array_map(
+                        fn (string $service) => ['image' => 'x', 'depends_on' => array_fill_keys($this->dependsOn[$service] ?? [], ['condition' => 'service_started'])],
+                        $services,
+                    )),
                     'volumes' => [
                         ...array_combine($volumeKeys, array_map(
                             fn ($key) => ['name' => $this->hardcodedVolumes[$key] ?? "{$name}_{$key}"],
@@ -158,7 +204,7 @@ class FakeShell extends Shell
 
             case 'create':
                 $labels = ['com.docker.compose.project' => $name, ...$this->boomLabels($cwd)];
-                foreach ($this->services as $service) {
+                foreach ($services as $service) {
                     $this->containers["{$name}-{$service}-1"] = ['labels' => $labels, 'state' => 'created'];
                 }
                 foreach ($volumeKeys as $key) {
@@ -361,6 +407,24 @@ class FakeShell extends Shell
         }
 
         return null;
+    }
+
+    /**
+     * Services the override named in $dir's COMPOSE_FILE puts in a profile.
+     *
+     * @return list<string>
+     */
+    private function skippedServices(string $dir): array
+    {
+        $files = explode(':', (string) $this->env($dir, 'COMPOSE_FILE'));
+        $override = end($files);
+        if (! str_ends_with((string) $override, '.compose.yaml') || ! is_file($override)) {
+            return [];
+        }
+
+        preg_match_all('/^  "([^"]+)":\n    profiles: /m', (string) file_get_contents($override), $matches);
+
+        return $matches[1];
     }
 
     /**

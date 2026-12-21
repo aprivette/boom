@@ -61,6 +61,8 @@ boom destroy abc-123
 
 Run every command from inside a Sail project: its main checkout or any of its booms. Every command accepts `--json`. In JSON mode stdout holds exactly one JSON document (`{"error": "..."}` on failure, exit code 1); progress always goes to stderr.
 
+`create` takes several minutes. Each step is announced on stderr and the output of Docker, Composer and npm is shown as it arrives. A step that prints nothing for 10 minutes is stopped with an error; the volume copy is exempt, because it is silent for as long as the data takes to copy.
+
 | Command | What it does |
 | --- | --- |
 | `boom create [<name>] [--ticket ABC-123] [--from <ref>] [--from-boom <name>]` | Create a boom. The name defaults to the lowercased ticket ID. |
@@ -73,17 +75,39 @@ Run every command from inside a Sail project: its main checkout or any of its bo
 ## What `boom create` does
 
 1. Fetches the default branch from origin (`git fetch origin <default>`; nothing local is pulled, merged or checked out) and adds a worktree at `../<project>.booms/<name>` on a new branch started from `origin/<default>` (the local default branch when there is no origin), with no upstream. The branch is `boom/<name>`; with `--ticket ABC-123`, `abc-123`, or `abc-123-<name>` when a name is also given. `--from <ref>` branches from that ref instead and fetches nothing.
-2. Clones every gitignored file and directory of the main checkout (`vendor`, `node_modules`, `.env`, `public/build`, ...) with APFS copy-on-write `cp -c`. `storage/logs`, `public/hot` (booms serve built assets only) and `bootstrap/cache` (a cached config would make the boom ignore its own `.env`; Laravel rebuilds the rest on boot) are skipped.
+2. Clones every gitignored file and directory of the main checkout (`vendor`, `node_modules`, `.env`, `public/build`, ...) with APFS copy-on-write `cp -c`. `storage/logs`, `public/hot` (booms serve built assets only) and `bootstrap/cache` (a cached config would make the boom ignore its own `.env`; Laravel rebuilds the rest on boot) are skipped. So is any ignored directory, at any depth, that holds a `.git` file: that is a git worktree or submodule, and a copy of it would still act on the original's index and HEAD.
 3. Writes `../<project>.booms/<name>.compose.yaml`, an override that removes every published host port, sets `dev.boom.project` / `dev.boom.name` labels and gives the app service the OrbStack domain `<ticket-or-name>.<project>.local` (HTTPS is automatic).
 4. Rewrites the boom's `.env`: `APP_URL`, `COMPOSE_PROJECT_NAME=<project>-<name>`, `COMPOSE_FILE` (so plain `./vendor/bin/sail` works in the boom), `BOOM_NAME=<name>` (read by the package's service provider) and, when present, `SESSION_DOMAIN` and `SANCTUM_STATEFUL_DOMAINS`.
-5. Raw-copies every named volume from the main checkout (or `--from-boom <name>`). The source's running containers are paused during the copy and unpaused on every exit path, including errors and Ctrl-C. Missing source volumes start empty with a warning.
-6. Starts the boom. If `composer.lock` differs from the main checkout it runs `composer install` in the container with `~/.composer/auth.json` passed as `COMPOSER_AUTH`; if `package-lock.json` differs it runs `npm ci`. It then warns when the boom's `vendor/composer/installed.json` does not list `aprivette/boom`.
+5. Raw-copies every named volume from the main checkout (or `--from-boom <name>`), except those `boom.json` lists in `empty_volumes`. The source's running containers are paused during the copy and unpaused on every exit path, including errors and Ctrl-C. If `create` is killed outright during the copy (`kill -9`, or an agent harness timing out), it cannot unpause anything itself: the next boom command you run, of any kind and in any project, unpauses those containers and says so. Until then, `docker unpause <container>` does the same by hand. Missing source volumes start empty with a warning.
+6. Starts the boom, without the services `boom.json` lists in `skip_services`. If `composer.lock` differs from the main checkout it runs `composer install` in the container with `~/.composer/auth.json` passed as `COMPOSER_AUTH`; if `package-lock.json` differs it runs `npm ci`. It then warns when the boom's `vendor/composer/installed.json` does not list `aprivette/boom`.
+
+Because `APP_URL` in the boom's `.env` is the boom's HTTPS domain, tests that depend on the request host can pass in the main checkout and fail in a boom. A project with such tests should pin the value in `phpunit.xml` (`<env name="APP_URL" value="http://localhost"/>`), so the suite does not depend on `.env`.
 
 The database and other services are reachable from the host through OrbStack container domains, e.g. `pgsql.<project>-<name>.orb.local` (shown by `boom info`). No host ports are published, so booms never collide with each other or with the main checkout.
 
 `create` refuses before touching anything when the boom's Compose project `<project>-<name>` already has containers or volumes (for example a sibling checkout named `<project>-<name>`), when another boom already uses the domain, or when the compose file uses `external: true` volumes or hardcodes volume `name:`s, either of which would make the boom share the source's data. If the boom's branch defines different volumes, the check is repeated after the worktree exists, and the worktree, branch and override are removed again on refusal.
 
-There is no state file: booms are derived from `git worktree list` and the `dev.boom.*` Docker labels.
+Nothing about booms is stored: they are derived from `git worktree list` and the `dev.boom.*` Docker labels. The only file boom keeps is a lock in the system temp directory while a volume copy runs, which lists the containers paused for that copy and is emptied when they run again.
+
+## `boom.json`: services a boom must not start, volumes it must not copy
+
+By default a boom starts every Compose service and copies every named volume. For a project with a scheduler or a queue worker that means a second scheduler and a second worker, and a copied Redis or Valkey volume carries the source's pending jobs, so they can run twice against whatever external credentials the cloned `.env` holds.
+
+Commit a `boom.json` at the project root to prevent that:
+
+```json
+{
+    "skip_services": ["scheduler", "horizon"],
+    "empty_volumes": ["sail-valkey"]
+}
+```
+
+- `skip_services`: Compose service names a boom never starts. `boom create` gives each a Compose profile (`boom-skipped`) in the boom's override, so `boom up` and plain `./vendor/bin/sail up` inside the boom leave them out too. A volume that only skipped services mount is not created or copied. To run one on purpose: `./vendor/bin/sail --profile boom-skipped up -d <service>` in the boom.
+- `empty_volumes`: Compose volume keys (the names under `volumes:` in the compose file) that start empty instead of being copied from the source.
+
+Both keys are optional. `create` reads the file from the boom's own checkout, so it must be committed on the ref the boom is created from. It refuses, and removes the worktree and branch again, when the file is not valid, names a service or volume the project does not have, skips the app service, or skips a service that a started service `depends_on`.
+
+A project without `boom.json` behaves as before.
 
 ## `boom destroy`
 
