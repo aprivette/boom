@@ -192,6 +192,14 @@ it('refuses to copy a volume onto itself and runs no container', function () {
         ->and($shell->log)->toBe([]);
 });
 
+it('copies volumes with a pinned image, so every copy runs the same cp', function () {
+    $shell = new FakeShell;
+    (new Docker($shell))->copyVolume('app_sail-pgsql', 'app-web_sail-pgsql');
+
+    expect($shell->log[0])->toContain('alpine:3.24')
+        ->and(Docker::COPY_IMAGE)->toMatch('/^alpine:\d+\.\d+$/');
+});
+
 it('quotes a value with spaces so bash, phpdotenv and docker compose all read it back exactly', function () {
     $dir = realpath(sys_get_temp_dir()).'/boom env '.bin2hex(random_bytes(4));
     mkdir($dir);

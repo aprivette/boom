@@ -12,7 +12,7 @@ use Boom\Support\Shell;
  */
 class Docker
 {
-    public const COPY_IMAGE = 'alpine:latest';
+    public const COPY_IMAGE = 'alpine:3.24';
 
     public function __construct(private readonly Shell $shell) {}
 
