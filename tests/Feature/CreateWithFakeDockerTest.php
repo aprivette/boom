@@ -69,6 +69,28 @@ function createBoom(array $args): array
     return [$code, json_decode(substr($output, strpos($output, "{\n")), true), $output];
 }
 
+/**
+ * @return list<string> the sail commands run in a boom that contain $needle
+ */
+function inBoom(string $name, string $needle): array
+{
+    return array_values(array_filter(
+        test()->shell->commandsContaining($needle),
+        fn (string $command) => str_starts_with($command, test()->booms."/{$name}/vendor/bin/sail "),
+    ));
+}
+
+/**
+ * @return list<string> the sail commands run in the main checkout that contain $needle
+ */
+function inMain(string $needle): array
+{
+    return array_values(array_filter(
+        test()->shell->commandsContaining($needle),
+        fn (string $command) => str_starts_with($command, test()->repo.'/vendor/bin/sail '),
+    ));
+}
+
 it('wires the worktree, .env, override and cloned files', function () {
     [$code] = createBoom(['name' => 'web', '--ticket' => 'ABC-7']);
     $boom = "{$this->booms}/web";
@@ -318,7 +340,7 @@ it('destroys only resources carrying both boom labels', function () {
         ->and(is_dir("{$this->booms}/web"))->toBeFalse();
 });
 
-it('runs composer install and npm ci only when the boom lockfile differs', function (bool $composerDiffers, bool $npmDiffers) {
+it('installs in the boom only when its lockfile differs from the up to date main checkout', function (bool $composerDiffers, bool $npmDiffers) {
     git($this->repo, 'checkout', '-q', '-b', 'alt');
     if ($composerDiffers) {
         put("{$this->repo}/composer.lock", "{\"v\": 2}\n");
@@ -330,8 +352,8 @@ it('runs composer install and npm ci only when the boom lockfile differs', funct
     git($this->repo, 'checkout', '-q', 'main');
 
     expect(createBoom(['name' => 'web', '--from' => 'alt'])[0])->toBe(0)
-        ->and($this->shell->commandsContaining('composer install'))->toHaveCount($composerDiffers ? 1 : 0)
-        ->and($this->shell->commandsContaining('npm ci'))->toHaveCount($npmDiffers ? 1 : 0);
+        ->and(inBoom('web', 'composer install'))->toHaveCount($composerDiffers ? 1 : 0)
+        ->and(inBoom('web', 'npm ci'))->toHaveCount($npmDiffers ? 1 : 0);
 })->with([
     'neither differs' => [false, false],
     'composer.lock differs' => [true, false],
@@ -364,7 +386,106 @@ it('skips npm ci when the boom branch has no package-lock.json', function () {
 
     expect(createBoom(['name' => 'web', '--from' => 'no-npm-lock'])[0])->toBe(0)
         ->and(file_exists("{$this->booms}/web/package-lock.json"))->toBeFalse()
+        ->and(inBoom('web', 'npm ci'))->toBe([]);
+});
+
+it('updates the packages of the main checkout, under its lock, before cloning them', function () {
+    $lockFile = sys_get_temp_dir()."/boom-{$this->project}.lock";
+    $locked = [];
+    $this->shell->failWhen = function (array $command) use (&$locked, $lockFile): bool {
+        $line = implode(' ', $command);
+        if (str_starts_with($line, "{$this->repo}/vendor/bin/sail exec") && str_ends_with($line, 'npm ci')) {
+            put("{$this->repo}/node_modules/pkg/index.js", 'updated');
+        }
+        if ($command[0] === 'cp' || str_starts_with($line, "{$this->repo}/vendor/bin/sail exec")) {
+            $lock = fopen($lockFile, 'c');
+            $locked[] = ! flock($lock, LOCK_EX | LOCK_NB);
+            fclose($lock);
+        }
+
+        return false;
+    };
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and(inMain('composer install'))->toHaveCount(1)
+        ->and(inMain('npm ci'))->toHaveCount(1)
+        ->and(file_get_contents("{$this->booms}/web/node_modules/pkg/index.js"))->toBe('updated')
+        ->and(count($locked))->toBeGreaterThan(2)
+        ->and($locked)->not->toContain(false);
+});
+
+it('replaces node_modules in the main checkout only when it is older than package-lock.json', function (int $installedAt, int $runs) {
+    put("{$this->repo}/node_modules/.package-lock.json", '{}');
+    touch("{$this->repo}/package-lock.json", 1_700_000_000);
+    touch("{$this->repo}/node_modules/.package-lock.json", $installedAt);
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and(inMain('npm ci'))->toHaveCount($runs);
+})->with(['newer' => [1_700_000_001, 0], 'older' => [1_699_999_999, 1]]);
+
+it('runs no install in a main checkout without lock files, which would write one', function () {
+    git($this->repo, 'rm', '-q', 'composer.lock', 'package-lock.json');
+    git($this->repo, 'commit', '-qm', 'drop locks');
+
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and($this->shell->commandsContaining('composer install'))->toBe([])
         ->and($this->shell->commandsContaining('npm ci'))->toBe([]);
+});
+
+it('installs everything in the boom, with a warning, when the main checkout could not be updated', function (bool $running, string $warning) {
+    if (! $running) {
+        $this->shell->containers = [];
+    }
+    $this->shell->failWhen = fn (array $command) => $command[0] === "{$this->repo}/vendor/bin/sail" && in_array('install', $command, true);
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(0)
+        ->and(implode("\n", $result['warnings']))->toContain($warning)
+        ->and(inBoom('web', 'composer install'))->toHaveCount(1)
+        ->and(inBoom('web', 'npm ci'))->toHaveCount(1);
+})->with([
+    'not running' => [false, 'The main checkout is not running'],
+    'install fails' => [true, "Could not update the main checkout's packages"],
+]);
+
+it('migrates the boom once its database is up, and never the main checkout', function () {
+    expect(createBoom(['name' => 'web'])[0])->toBe(0)
+        ->and($this->shell->commandsContaining('artisan migrate'))->toBe(inBoom('web', 'artisan migrate'))
+        ->and(inBoom('web', 'artisan migrate'))->toHaveCount(1);
+
+    $commands = array_map(fn (array $command) => implode(' ', array_slice($command, 1)), $this->shell->log);
+    expect(array_search('up -d --wait pgsql', $commands, true))->toBeInt()
+        ->toBeLessThan(array_search('exec -T -u sail laravel.test php artisan migrate --no-interaction', $commands, true));
+});
+
+it('only migrates a database that belongs to the boom', function (string $env, bool $migrates) {
+    put("{$this->repo}/.env", $env);
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(0)
+        ->and($this->shell->commandsContaining('artisan migrate'))->toHaveCount($migrates ? 1 : 0)
+        ->and(str_contains(implode("\n", $result['warnings']), 'Migrations were not run'))->toBe(! $migrates);
+})->with([
+    'compose service' => ["DB_HOST=pgsql\n", true],
+    'sqlite' => ["DB_CONNECTION=sqlite\n", true],
+    'url to a compose service' => ["DB_URL=pgsql://u:p@pgsql:5432/app\n", true],
+    'remote host' => ["DB_HOST=db.example.com\n", false],
+    'remote url over a local host' => ["DB_HOST=pgsql\nDB_URL=pgsql://u:p@db.example.com/app\n", false],
+    'remote url with sqlite' => ["DB_CONNECTION=sqlite\nDATABASE_URL=pgsql://u:p@db.example.com/app\n", false],
+    'host on the machine' => ["DB_HOST=host.docker.internal\n", false],
+    'unknown' => ["APP_NAME=x\n", false],
+]);
+
+it('keeps the boom, with a warning, when migrations fail', function () {
+    $this->shell->failWhen = fn (array $command) => in_array('migrate', $command, true);
+
+    [$code, $result] = createBoom(['name' => 'web']);
+
+    expect($code)->toBe(0)
+        ->and(implode("\n", $result['warnings']))->toContain('Migrations failed')
+        ->and(is_dir("{$this->booms}/web"))->toBeTrue();
 });
 
 it('holds an exclusive per-source lock while it pauses and copies', function () {

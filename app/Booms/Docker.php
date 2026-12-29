@@ -126,13 +126,18 @@ class Docker
     }
 
     /**
+     * Running (not paused) containers of a Compose project, or of one of its services.
+     *
      * @return list<string>
      */
-    public function runningContainers(string $composeProject): array
+    public function runningContainers(string $composeProject, ?string $service = null): array
     {
-        $ids = $this->shell->run(['docker', 'ps', '-q', '--filter', "label=com.docker.compose.project={$composeProject}", '--filter', 'status=running']);
-
-        return array_values(array_filter(explode("\n", $ids)));
+        return $this->ids([
+            'docker', 'ps', '-q',
+            '--filter', "label=com.docker.compose.project={$composeProject}",
+            ...($service === null ? [] : ['--filter', "label=com.docker.compose.service={$service}"]),
+            '--filter', 'status=running',
+        ]);
     }
 
     /**

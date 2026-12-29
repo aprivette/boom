@@ -59,6 +59,11 @@ class Project
         return dirname($this->path).'/'.basename($this->path).'.booms';
     }
 
+    public function env(): EnvFile
+    {
+        return new EnvFile($this->path.'/.env');
+    }
+
     public function git(string ...$args): string
     {
         return $this->shell->run(['git', '-C', $this->path, ...$args]);
@@ -120,7 +125,7 @@ class Project
      */
     public function baseComposeFiles(): array
     {
-        $configured = (new EnvFile($this->path.'/.env'))->get('COMPOSE_FILE');
+        $configured = $this->env()->get('COMPOSE_FILE');
 
         if ($configured !== null && $configured !== '') {
             return explode(':', $configured);
@@ -137,7 +142,7 @@ class Project
 
     public function appService(): string
     {
-        return (new EnvFile($this->path.'/.env'))->get('APP_SERVICE') ?: 'laravel.test';
+        return $this->env()->get('APP_SERVICE') ?: 'laravel.test';
     }
 
     /**

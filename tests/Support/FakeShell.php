@@ -121,7 +121,7 @@ class FakeShell extends Shell
         $labels = ['com.docker.compose.project' => $composeProject, ...$labels];
 
         foreach ($this->services as $service) {
-            $this->containers["{$composeProject}-{$service}-1"] = ['labels' => $labels, 'state' => $state];
+            $this->containers["{$composeProject}-{$service}-1"] = ['labels' => [...$labels, 'com.docker.compose.service' => $service], 'state' => $state];
         }
         foreach ($this->volumeKeys as $key) {
             $this->volumes[$this->hardcodedVolumes[$key] ?? "{$composeProject}_{$key}"] = $labels;
@@ -205,7 +205,7 @@ class FakeShell extends Shell
             case 'create':
                 $labels = ['com.docker.compose.project' => $name, ...$this->boomLabels($cwd)];
                 foreach ($services as $service) {
-                    $this->containers["{$name}-{$service}-1"] = ['labels' => $labels, 'state' => 'created'];
+                    $this->containers["{$name}-{$service}-1"] = ['labels' => [...$labels, 'com.docker.compose.service' => $service], 'state' => 'created'];
                 }
                 foreach ($volumeKeys as $key) {
                     $this->volumes[$this->hardcodedVolumes[$key] ?? "{$name}_{$key}"] = $labels;
