@@ -31,7 +31,7 @@ vendor/bin/boom create login-fix --ticket ABC-123 --json   # name login-fix, bra
 
 ### It takes minutes
 
-`create` usually runs for several minutes: it creates containers (pulling or building images when needed), copies every data volume, starts the containers, installs dependencies when a lock file differs, and waits up to 60 seconds for the URL to answer. It runs in the foreground and exits when the boom is ready; it leaves no process behind.
+`create` usually runs for several minutes: it creates containers (pulling or building images when needed), copies every data volume, starts the containers, installs dependencies, runs migrations, and waits up to 60 seconds for the URL to answer. It runs in the foreground and exits when the boom is ready; it leaves no process behind.
 
 - Give it a timeout of at least 10 minutes, or run it in the background and wait for it to exit.
 - Progress is written to stderr as it happens: one `-> step` line per step, plus the live output of Docker, Composer and npm. Piping the command through `tail` or `head` hides all of it until the command exits, which looks like a hang.
@@ -54,14 +54,14 @@ The result:
 }
 ```
 
-Read every entry in `warnings`. One says `aprivette/boom is not installed`: the app then generates `http://` URLs behind OrbStack's HTTPS proxy and pages render blank in the browser until the project requires the package.
+Read every entry in `warnings`. One says `aprivette/boom is not installed`: the app then generates `http://` URLs behind OrbStack's HTTPS proxy and pages render blank in the browser until the project requires the package. One says `Migrations were not run` or `Migrations failed`: the boom's database may not match its code.
 
 ## Working in a boom
 
 - Do all work inside `path`. Run `./vendor/bin/sail ...` there; it targets only this boom's containers.
 - The app is served at `url` over HTTPS. From the host the database is at `db_host`; inside the containers `DB_HOST` works as usual.
 - A boom serves built assets only: after frontend changes, run `./vendor/bin/sail npm run build` in the boom.
-- Commit on the boom's branch. `create` never pulls, checks out or writes in the main checkout, and nothing in a boom is shared with it.
+- Commit on the boom's branch. `create` never pulls, checks out or migrates in the main checkout; it only updates the packages there (`composer install`, `npm ci`) before cloning them. Nothing in a boom is shared with it.
 
 ## Other commands
 

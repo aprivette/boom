@@ -58,7 +58,8 @@ class Creator
 
         // Resolve the boom's Compose project from the main checkout's compose files
         // and refuse before anything is created if it would collide.
-        $sourceConfig = $this->docker->config($source?->path() ?? $project->path);
+        $mainConfig = $this->docker->config($project->path);
+        $sourceConfig = $source === null ? $mainConfig : $this->docker->config($source->path());
         $planned = new Boom($project, $name, null);
         $this->assertIsolated(
             $planned,
@@ -82,7 +83,7 @@ class Creator
         try {
             // Marks the branch as this boom's, so destroy never deletes a branch it did not create.
             $project->git('config', "branch.{$branch}.boom", $name);
-            $this->prepare($project, $boom, $domain);
+            $mainIsCurrent = $this->prepare($project, $boom, $domain, $mainConfig['name']);
             // The branch may define different volumes than the main checkout: check again.
             $this->assertIsolated($boom, $this->docker->config($boom->path()), $sourceConfig['volumes']);
         } catch (Throwable $e) {
@@ -96,7 +97,7 @@ class Creator
         }
 
         try {
-            $this->launch($project, $boom, $sourceConfig);
+            $this->launch($project, $boom, $sourceConfig, $mainIsCurrent);
         } catch (Throwable $e) {
             throw new BoomException($e->getMessage()."\n\nThe partial boom was left in place. Remove it with `boom destroy {$name} --force`.", previous: $e);
         }
@@ -163,10 +164,22 @@ class Creator
         return $failures;
     }
 
-    private function prepare(Project $project, Boom $boom, string $domain): void
+    /**
+     * @return bool whether the cloned packages match the main checkout's lock files
+     */
+    private function prepare(Project $project, Boom $boom, string $domain, string $mainComposeProject): bool
     {
-        $this->step('Cloning gitignored files from the main checkout');
-        $this->cloneIgnored($project->path, $boom->path());
+        // One create at a time: another must not clone packages while they are being
+        // replaced, or pause the container that is installing them.
+        $lock = $this->lock($mainComposeProject);
+        try {
+            $mainIsCurrent = $this->updateMainPackages($project, $mainComposeProject);
+            $this->step('Cloning gitignored files from the main checkout');
+            $this->cloneIgnored($project->path, $boom->path());
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
 
         $this->step('Writing compose override and .env');
         $baseFiles = $project->baseComposeFiles();
@@ -201,12 +214,14 @@ class Creator
                 $env->set($key, $domain);
             }
         }
+
+        return $mainIsCurrent;
     }
 
     /**
      * @param  array{name: string, volumes: array<string, string>}  $source
      */
-    private function launch(Project $project, Boom $boom, array $source): void
+    private function launch(Project $project, Boom $boom, array $source, bool $mainIsCurrent): void
     {
         $this->step('Creating containers and volumes');
         $this->docker->sail($boom->path(), ['create']);
@@ -216,7 +231,8 @@ class Creator
         $this->step('Starting containers');
         $this->docker->sail($boom->path(), ['up', '-d']);
 
-        $this->installDependencies($project, $boom);
+        $this->installDependencies($project, $boom, $mainIsCurrent);
+        $this->migrate($project, $boom);
 
         $version = self::packageVersion($boom->path());
         if ($version !== null && (str_starts_with($version, 'dev-') || str_ends_with($version, '-dev'))) {
@@ -358,11 +374,7 @@ class Creator
 
         // One copy per source at a time: a concurrent create from the same source
         // must not see our pause as its own, or lift it while we copy.
-        $lock = fopen(PauseRecord::path($source['name']), 'c+');
-        if (! flock($lock, LOCK_EX | LOCK_NB)) {
-            $this->step("Waiting for another boom copying from {$source['name']}");
-            flock($lock, LOCK_EX);
-        }
+        $lock = $this->lock($source['name']);
 
         try {
             // Read inside the lock. Containers someone else already paused stay
@@ -415,6 +427,22 @@ class Creator
     }
 
     /**
+     * Take the exclusive lock of a source Compose project, waiting for it if needed.
+     *
+     * @return resource
+     */
+    private function lock(string $source)
+    {
+        $lock = fopen(PauseRecord::path($source), 'c+');
+        if (! flock($lock, LOCK_EX | LOCK_NB)) {
+            $this->step("Waiting for another boom being created from {$source}");
+            flock($lock, LOCK_EX);
+        }
+
+        return $lock;
+    }
+
+    /**
      * Unpause the source when the user interrupts the copy, then exit.
      *
      * @return array<int, mixed> the handlers that were replaced
@@ -450,26 +478,123 @@ class Creator
         }
     }
 
-    private function installDependencies(Project $project, Boom $boom): void
+    /**
+     * Bring the main checkout's vendor and node_modules in line with its lock
+     * files, so the boom never clones stale packages. Only ignored files change:
+     * neither command writes a lock file that exists. A main checkout that cannot
+     * be updated does not stop the boom, which then installs its own packages.
+     *
+     * @return bool whether the main checkout's packages now match its lock files
+     */
+    private function updateMainPackages(Project $project, string $composeProject): bool
     {
-        $user = $boom->env()->get('APP_USER') ?: 'sail';
-        $service = $project->appService();
+        if ($this->docker->runningContainers($composeProject, $project->appService()) === []) {
+            $this->warn('The main checkout is not running, so its packages were not updated. The boom installs its own instead.');
 
-        if (self::differs("{$project->path}/composer.lock", "{$boom->path()}/composer.lock")) {
-            $this->step('composer.lock differs from the main checkout: running composer install in the boom');
-            $authFile = ($_SERVER['HOME'] ?? getenv('HOME')).'/.composer/auth.json';
-            $auth = is_file($authFile) ? ['COMPOSER_AUTH' => (string) file_get_contents($authFile)] : [];
-
-            $this->docker->sail(
-                $boom->path(),
-                ['exec', '-T', '-u', $user, ...($auth ? ['-e', 'COMPOSER_AUTH'] : []), $service, 'composer', 'install', '--no-interaction'],
-                $auth,
-            );
+            return false;
         }
 
-        if (self::differs("{$project->path}/package-lock.json", "{$boom->path()}/package-lock.json")) {
-            $this->step('package-lock.json differs from the main checkout: running npm ci in the boom');
-            $this->docker->sail($boom->path(), ['exec', '-T', '-u', $user, $service, 'npm', 'ci']);
+        $user = $project->env()->get('APP_USER') ?: 'sail';
+
+        try {
+            // Without a lock file, composer install would write one.
+            if (is_file("{$project->path}/composer.lock")) {
+                $this->step('Running composer install in the main checkout');
+                $this->composerInstall($project->path, $user, $project->appService());
+            }
+            if (self::nodeModulesOutdated($project->path)) {
+                $this->step('node_modules is older than package-lock.json: running npm ci in the main checkout');
+                $this->npmCi($project->path, $user, $project->appService());
+            }
+        } catch (BoomException $e) {
+            $this->warn("Could not update the main checkout's packages. The boom installs its own instead. {$e->getMessage()}");
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * npm writes node_modules/.package-lock.json at the end of every install.
+     * npm ci deletes node_modules first, which breaks a running dev server, so it
+     * only runs in the main checkout when that file is missing or older than the lock.
+     */
+    private static function nodeModulesOutdated(string $dir): bool
+    {
+        $lock = "{$dir}/package-lock.json";
+        $installed = "{$dir}/node_modules/.package-lock.json";
+
+        return is_file($lock) && (! is_file($installed) || filemtime($installed) < filemtime($lock));
+    }
+
+    /** The boom has the main checkout's packages: install only what may differ from its own lock files. */
+    private function installDependencies(Project $project, Boom $boom, bool $mainIsCurrent): void
+    {
+        $user = $boom->env()->get('APP_USER') ?: 'sail';
+
+        foreach (['composer.lock' => $this->composerInstall(...), 'package-lock.json' => $this->npmCi(...)] as $lock => $install) {
+            if (is_file("{$boom->path()}/{$lock}") && (! $mainIsCurrent || self::differs("{$project->path}/{$lock}", "{$boom->path()}/{$lock}"))) {
+                $this->step("Installing the packages of {$lock} in the boom");
+                $install($boom->path(), $user, $project->appService());
+            }
+        }
+    }
+
+    private function composerInstall(string $dir, string $user, string $service): void
+    {
+        $authFile = ($_SERVER['HOME'] ?? getenv('HOME')).'/.composer/auth.json';
+        $auth = is_file($authFile) ? ['COMPOSER_AUTH' => (string) file_get_contents($authFile)] : [];
+
+        $this->docker->sail(
+            $dir,
+            ['exec', '-T', '-u', $user, ...($auth ? ['-e', 'COMPOSER_AUTH'] : []), $service, 'composer', 'install', '--no-interaction'],
+            $auth,
+        );
+    }
+
+    private function npmCi(string $dir, string $user, string $service): void
+    {
+        $this->docker->sail($dir, ['exec', '-T', '-u', $user, $service, 'npm', 'ci']);
+    }
+
+    /**
+     * Migrate the boom's copy of the database, never the main checkout's. The boom
+     * has the main checkout's .env, so this only runs when the database is
+     * the boom's own: SQLite, or a host that is one of its Compose services.
+     */
+    private function migrate(Project $project, Boom $boom): void
+    {
+        $env = $boom->env();
+        $urls = array_filter([$env->get('DB_URL'), $env->get('DATABASE_URL')]);
+        $services = array_keys($this->docker->config($boom->path())['services']);
+
+        // A URL takes precedence over DB_HOST in Laravel's database config.
+        $hosts = $urls === []
+            ? [$env->get('DB_HOST')]
+            : array_map(fn (string $url) => parse_url($url, PHP_URL_HOST), array_values($urls));
+        $sqlite = $urls === [] && $env->get('DB_CONNECTION') === 'sqlite';
+
+        foreach ($sqlite ? [] : $hosts as $host) {
+            if (! in_array($host, $services, true)) {
+                $this->warn('Migrations were not run: the database host in .env is not one of the services this boom runs, so it may be shared. Run `./vendor/bin/sail artisan migrate` in the boom if that is safe.');
+
+                return;
+            }
+        }
+
+        try {
+            if (! $sqlite) {
+                // A copied database first recovers from having been paused mid-write.
+                $this->step('Waiting for the database');
+                $this->docker->sail($boom->path(), ['up', '-d', '--wait', ...array_unique($hosts)]);
+            }
+
+            $this->step('Running migrations in the boom');
+            // No --force: an app whose environment is production must not migrate unasked.
+            $this->docker->sail($boom->path(), ['exec', '-T', '-u', $env->get('APP_USER') ?: 'sail', $project->appService(), 'php', 'artisan', 'migrate', '--no-interaction']);
+        } catch (BoomException $e) {
+            $this->warn("Migrations failed, so the boom's database may not match its code. Run `./vendor/bin/sail artisan migrate` in {$boom->path()}. {$e->getMessage()}");
         }
     }
 
